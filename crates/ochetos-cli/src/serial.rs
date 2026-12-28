@@ -24,46 +24,61 @@ use std::io::{IsTerminal, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_JSON_OUTPUT_BYTES: usize = 64 * 1024;
 const RX_COALESCE_BYTES: usize = 1024;
+// Each driver read holds at most 4096 bytes. Bound the backlog during flashing
+// and when a slow stdout consumer stalls the monitor.
+const MONITOR_QUEUE_CAPACITY: usize = 4096;
 
-enum RxEvent {
+const RX_COALESCE_TIME: Duration = Duration::from_millis(50);
+
+enum MonitorEvent {
+    Input(Result<Option<String>>),
     Bytes(Vec<u8>),
     Disconnected(String),
 }
 
+#[derive(Clone)]
+struct MonitorSender {
+    tx: mpsc::SyncSender<MonitorEvent>,
+    overflow: Arc<AtomicBool>,
+}
+
+impl MonitorSender {
+    // Never block the driver callback. Closing the port joins the reader thread.
+    fn publish(&self, event: MonitorEvent) {
+        if matches!(self.tx.try_send(event), Err(mpsc::TrySendError::Full(_))) {
+            self.overflow.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 struct OpenSerial {
-    device: SerialDevice,
-    conn: Arc<SerialConnection>,
-    rx: mpsc::Receiver<RxEvent>,
+    conn: SerialConnection,
+    events: MonitorSender,
+    rx: mpsc::Receiver<MonitorEvent>,
 }
 
 impl OpenSerial {
     fn open(device: SerialDevice, settings: &SerialSettings) -> Result<Self> {
-        let (rx_tx, rx_rx) = mpsc::channel::<RxEvent>();
-        let rx_data_tx = rx_tx.clone();
+        let (tx, rx) = mpsc::sync_channel(MONITOR_QUEUE_CAPACITY);
+        let events = MonitorSender {
+            tx,
+            overflow: Arc::default(),
+        };
+        let data = events.clone();
+        let disconnect = events.clone();
         let conn = SerialConnection::open(
-            device.clone(),
-            settings,
-            move |chunk| {
-                let _ = rx_data_tx.send(RxEvent::Bytes(chunk.to_vec()));
-            },
-            move |msg| {
-                let _ = rx_tx.send(RxEvent::Disconnected(msg.to_string()));
-            },
-        )?;
-        Ok(Self {
             device,
-            conn: Arc::new(conn),
-            rx: rx_rx,
-        })
-    }
-
-    fn close(&self) {
-        self.conn.close();
+            settings,
+            move |chunk| data.publish(MonitorEvent::Bytes(chunk.to_vec())),
+            move |msg| disconnect.publish(MonitorEvent::Disconnected(msg.to_string())),
+        )?;
+        Ok(Self { conn, events, rx })
     }
 }
 
@@ -251,6 +266,7 @@ impl StopSpec {
     }
 }
 
+/// Run a serial command and preserve its name on errors.
 pub fn run(
     action: SerialAction,
     global: &GlobalArgs,
@@ -280,26 +296,26 @@ pub fn run(
             payload,
             line_ending,
         } => {
-            let settings = build_settings(&config)
-                .map_err(|e| CommandFailure::from_error(e).with_command("serial.send"))?;
-            let bytes = encode_send_payload(&payload, line_ending)
-                .map_err(|e| CommandFailure::from_error(e).with_command("serial.send"))?;
-            let device = resolve_serial_port(&port).map_err(|f| f.with_command("serial.send"))?;
-            let conn = SerialConnection::open(device.clone(), &settings, |_| {}, |_| {})
-                .map_err(|e| CommandFailure::from_error(e).with_command("serial.send"))?;
-            let send_res = conn.send(&bytes);
-            conn.close();
-            send_res.map_err(|e| CommandFailure::from_error(e).with_command("serial.send"))?;
-            if mode == OutputMode::Human && !quiet {
-                println!("Sent {} bytes to {}", bytes.len(), device.id);
-            }
-            Ok((
-                "serial.send",
-                json!({
-                    "port": device.id,
-                    "txBytes": bytes.len(),
-                }),
-            ))
+            let cmd = "serial.send";
+            let res = (|| -> std::result::Result<Value, CommandFailure> {
+                let settings = build_settings(&config)?;
+                let bytes = encode_send_payload(&payload, line_ending)?;
+                cancel.check()?;
+                let device = resolve_serial_port(&port)?;
+                let conn = SerialConnection::open(device, &settings, |_| {}, |_| {})?;
+                cancel.check()?;
+                conn.send(&bytes)?;
+                if mode == OutputMode::Human && !quiet {
+                    let message = l10n::tr_args(
+                        "cli.serialSent",
+                        &[&bytes.len().to_string(), &conn.device.id],
+                    );
+                    writeln!(std::io::stdout().lock(), "{message}").map_err(OchetosError::from)?;
+                }
+                Ok(json!({"port": conn.device.id, "txBytes": bytes.len()}))
+            })();
+            res.map(|data| (cmd, data))
+                .map_err(|failure| failure.with_command(cmd))
         }
         SerialAction::Monitor {
             port,
@@ -407,16 +423,13 @@ pub fn run(
                             let _ = err.flush();
                         }
                     });
-                    if let Err(err) = STM32Workflow::new().execute(
+                    STM32Workflow::new().execute(
                         WorkflowAction::ResetTarget,
                         &ctx,
                         &interaction,
                         cancel,
                         &log,
-                    ) {
-                        open.close();
-                        return Err(err.into());
-                    }
+                    )?;
                 }
 
                 let max_json_bytes = max_bytes.map_or(DEFAULT_JSON_OUTPUT_BYTES, NonZeroUsize::get);
@@ -452,54 +465,56 @@ fn monitor_open(
     cancel: &CancelToken,
 ) -> Result<Value> {
     let OpenSerial {
-        device,
         conn,
-        rx: rx_rx,
+        events: MonitorSender { tx, overflow },
+        rx,
     } = open;
-
     let start = Instant::now();
     let mut tx_bytes = 0usize;
+    let mut send = |payload: &[u8]| -> Result<()> {
+        cancel.check()?;
+        check_output()?;
+        conn.send(payload)?;
+        tx_bytes = tx_bytes.saturating_add(payload.len());
+        if mode == OutputMode::Jsonl {
+            let data = match format {
+                SerialFormat::Text => String::from_utf8_lossy(payload).into_owned(),
+                SerialFormat::Hex => SerialCommand::format_hex(payload),
+            };
+            emit_event(
+                mode,
+                "tx",
+                json!({
+                    "tsMs": start.elapsed().as_millis() as u64,
+                    "data": data,
+                    "bytes": payload.len(),
+                }),
+            );
+        }
+        Ok(())
+    };
 
     if let Some(payload) = initial_tx {
-        if let Err(err) = conn.send(payload) {
-            conn.close();
-            return Err(err);
-        }
-        tx_bytes = payload.len();
-        let ts_ms = start.elapsed().as_millis() as u64;
-        let tx_data = match format {
-            SerialFormat::Text => String::from_utf8_lossy(payload).into_owned(),
-            SerialFormat::Hex => SerialCommand::format_hex(payload),
-        };
-        emit_event(
-            mode,
-            "tx",
-            json!({
-                "tsMs": ts_ms,
-                "data": tx_data,
-                "bytes": payload.len(),
-            }),
-        );
+        send(payload)?;
     }
 
     if interactive {
-        let tx_conn = conn.clone();
+        // Only the monitor owns the port. A blocked stdin read cannot keep it
+        // alive after a timeout, and input errors reach the terminal result.
         let tx_cancel = cancel.clone();
         std::thread::Builder::new()
             .name("ochetos-cli-stdin".into())
             .spawn(move || {
                 while !tx_cancel.is_cancelled() {
-                    match read_line_cancellable(&tx_cancel) {
-                        Ok(Some(line)) => {
-                            if tx_conn.send(line.as_bytes()).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
+                    let input = read_line_cancellable(&tx_cancel);
+                    let finished = !matches!(input, Ok(Some(_)));
+                    if tx.send(MonitorEvent::Input(input)).is_err() || finished {
+                        break;
                     }
                 }
-            })
-            .map_err(|e| OchetosError::Io(e.to_string()))?;
+            })?;
+    } else {
+        drop(tx);
     }
 
     let mut decoder = SerialDecoder::new();
@@ -509,109 +524,123 @@ fn monitor_open(
     let mut matched_window = String::new();
     let mut json_output = String::new();
     let mut json_truncated = false;
-    let mut pending_rx = String::new();
-    let mut pending_ts = 0u64;
+    let mut batch = RxBatch::default();
+
+    let mut display_rx = |text: &str, elapsed: Duration, batch: &mut RxBatch| -> Result<()> {
+        match mode {
+            OutputMode::Jsonl => {
+                batch.push(text, elapsed);
+                if let Some(event) = batch.take_ready(elapsed) {
+                    emit_event(mode, "rx", event);
+                }
+            }
+            OutputMode::Json if !json_truncated => {
+                let remaining = max_json_bytes.saturating_sub(json_output.len());
+                let cut = text.floor_char_boundary(remaining.min(text.len()));
+                json_output.push_str(&text[..cut]);
+                json_truncated = cut < text.len();
+            }
+            OutputMode::Json => {}
+            OutputMode::Human => {
+                let mut out = std::io::stdout().lock();
+                if timestamp {
+                    write!(out, "[{:>6}ms] ", elapsed.as_millis())?;
+                }
+                write!(out, "{text}")?;
+                out.flush()?;
+            }
+        }
+        Ok(())
+    };
 
     let stop_reason = loop {
-        if cancel.is_cancelled() {
-            flush_rx_batch(mode, format, &mut pending_rx, pending_ts, true);
-            conn.close();
-            return Err(OchetosError::Cancelled);
+        let elapsed = start.elapsed();
+        let wait = batch.wait(elapsed);
+        if wait.is_zero() {
+            batch.flush();
         }
-        if let Some(limit) = stop.duration
-            && start.elapsed() >= limit
-        {
-            flush_rx_batch(mode, format, &mut pending_rx, pending_ts, true);
+        if cancel.is_cancelled() {
+            break Err(OchetosError::Cancelled);
+        }
+        if let Err(err) = check_output() {
+            break Err(err);
+        }
+        if overflow.load(Ordering::Relaxed) {
+            break Err(OchetosError::coded(ErrorCode::Io, "cli.serialOverflow"));
+        }
+        if stop.duration.is_some_and(|limit| elapsed >= limit) {
             if stop.waits_for_match() {
-                conn.close();
-                return Err(OchetosError::Timeout {
-                    message: ochetos_core::l10n::tr("cli.serialUntilTimeout"),
+                break Err(OchetosError::Timeout {
+                    message: l10n::tr("cli.serialUntilTimeout"),
                     result: None,
                 });
             }
-            break "duration";
+            break Ok("duration");
         }
 
-        let wait = stop.duration.map_or_else(
-            || Duration::from_millis(50),
-            |limit| {
-                limit
-                    .saturating_sub(start.elapsed())
-                    .min(Duration::from_millis(50))
-            },
-        );
-        match rx_rx.recv_timeout(wait) {
-            Ok(RxEvent::Bytes(chunk)) => {
-                let (chunk, stop_reason) = stop.accept(&chunk, &mut rx_bytes, &mut rx_lines);
-                let mut decoded_text = if format == SerialFormat::Text || stop.waits_for_match() {
-                    decoder.append(chunk)
-                } else {
-                    String::new()
-                };
-                if stop_reason.is_some() {
-                    decoded_text.push_str(&decoder.finish());
+        let wait = stop
+            .duration
+            .map_or(wait, |limit| limit.saturating_sub(elapsed).min(wait));
+        let chunk = match rx.recv_timeout(wait) {
+            Ok(MonitorEvent::Bytes(chunk)) => chunk,
+            Ok(MonitorEvent::Input(Ok(Some(line)))) => {
+                batch.flush();
+                if let Err(err) = send(line.as_bytes()) {
+                    break Err(err);
                 }
-                let matched = stop.matches(&mut matched_window, &decoded_text);
-                let display = match format {
-                    SerialFormat::Text => decoded_text,
-                    SerialFormat::Hex => hex_view.append(chunk),
-                };
-                if !display.is_empty() {
-                    let ts_ms = start.elapsed().as_millis() as u64;
-                    match mode {
-                        OutputMode::Jsonl => {
-                            if pending_rx.is_empty() {
-                                pending_ts = ts_ms;
-                            }
-                            pending_rx.push_str(&display);
-                            flush_rx_batch(mode, format, &mut pending_rx, pending_ts, false);
-                        }
-                        OutputMode::Json => {
-                            if !json_truncated {
-                                let remaining = max_json_bytes.saturating_sub(json_output.len());
-                                if display.len() <= remaining {
-                                    json_output.push_str(&display);
-                                } else {
-                                    let cut = display.floor_char_boundary(remaining);
-                                    json_output.push_str(&display[..cut]);
-                                    json_truncated = true;
-                                }
-                            }
-                        }
-                        OutputMode::Human => {
-                            let mut out = std::io::stdout().lock();
-                            if timestamp {
-                                let _ = write!(out, "[{ts_ms:>6}ms] ");
-                            }
-                            let _ = write!(out, "{display}");
-                            let _ = out.flush();
-                        }
-                    }
-                }
-
-                if matched {
-                    break "matched";
-                }
-                if let Some(reason) = stop_reason {
-                    break reason;
-                }
+                continue;
             }
-            Ok(RxEvent::Disconnected(msg)) => {
-                flush_rx_batch(mode, format, &mut pending_rx, pending_ts, true);
-                conn.close();
-                return Err(OchetosError::coded_msg(ErrorCode::DeviceNotFound, msg));
+            Ok(MonitorEvent::Input(Ok(None))) => break cancel.check().map(|()| "closed"),
+            Ok(MonitorEvent::Input(Err(err))) => break Err(err),
+            Ok(MonitorEvent::Disconnected(msg)) => {
+                break Err(OchetosError::coded_msg(ErrorCode::DeviceNotFound, msg));
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                flush_rx_batch(mode, format, &mut pending_rx, pending_ts, true);
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(OchetosError::coded(
+                    ErrorCode::DeviceNotFound,
+                    "core.hardware.serialDisconnected",
+                ));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break "closed",
+        };
+        let (chunk, reason) = stop.accept(&chunk, &mut rx_bytes, &mut rx_lines);
+        let mut text = if format == SerialFormat::Text || stop.waits_for_match() {
+            decoder.append(chunk)
+        } else {
+            String::new()
+        };
+        if reason.is_some() {
+            text.push_str(&decoder.finish());
+        }
+        let matched = stop.matches(&mut matched_window, &text);
+        let display = match format {
+            SerialFormat::Text => text,
+            SerialFormat::Hex => hex_view.append(chunk),
+        };
+        if !display.is_empty() {
+            display_rx(&display, start.elapsed(), &mut batch)?;
+        }
+        if matched {
+            break Ok("matched");
+        }
+        if let Some(reason) = reason {
+            break Ok(reason);
         }
     };
 
-    flush_rx_batch(mode, format, &mut pending_rx, pending_ts, true);
-    conn.close();
+    // Preserve the original monitor error if writing the decoder tail also fails.
+    let trailing = decoder.finish();
+    let tail_result = if format == SerialFormat::Text && !trailing.is_empty() {
+        display_rx(&trailing, start.elapsed(), &mut batch)
+    } else {
+        Ok(())
+    };
+    batch.flush();
+    let stop_reason = stop_reason?;
+    tail_result?;
+    check_output()?;
     let mut payload = serde_json::Map::new();
-    payload.insert("port".into(), json!(device.id));
+    payload.insert("port".into(), json!(conn.device.id));
     payload.insert("rxBytes".into(), json!(rx_bytes));
     if tx_bytes > 0 {
         payload.insert("txBytes".into(), json!(tx_bytes));
@@ -629,43 +658,58 @@ fn monitor_open(
     Ok(Value::Object(payload))
 }
 
-fn flush_rx_batch(
-    mode: OutputMode,
-    format: SerialFormat,
-    pending: &mut String,
-    ts_ms: u64,
-    force: bool,
-) {
-    if mode != OutputMode::Jsonl || pending.is_empty() {
-        return;
-    }
-    let emit_len = if force || pending.len() >= RX_COALESCE_BYTES {
-        pending.len()
-    } else if matches!(format, SerialFormat::Text)
-        && let Some(pos) = pending.rfind('\n')
-    {
-        pos + 1
-    } else {
-        return;
-    };
-    let chunk: String = pending.drain(..emit_len).collect();
-    emit_event(
-        mode,
-        "rx",
-        json!({
-            "tsMs": ts_ms,
-            "data": chunk,
-        }),
-    );
+#[derive(Default)]
+struct RxBatch {
+    text: String,
+    first: Duration,
 }
 
-pub fn resolve_serial_port(
-    args: &SerialPortArgs,
-) -> std::result::Result<SerialDevice, CommandFailure> {
+impl RxBatch {
+    const fn wait(&self, now: Duration) -> Duration {
+        if self.text.is_empty() {
+            RX_COALESCE_TIME
+        } else {
+            RX_COALESCE_TIME.saturating_sub(now.saturating_sub(self.first))
+        }
+    }
+
+    fn push(&mut self, text: &str, now: Duration) {
+        if self.text.is_empty() {
+            self.first = now;
+        }
+        self.text.push_str(text);
+    }
+
+    fn take_ready(&mut self, now: Duration) -> Option<Value> {
+        let end = if self.text.len() >= RX_COALESCE_BYTES || self.wait(now).is_zero() {
+            self.text.len()
+        } else {
+            self.text.rfind('\n')? + 1
+        };
+        let event = json!({"tsMs": self.first.as_millis() as u64, "data": &self.text[..end]});
+        self.text.drain(..end);
+        self.first = now;
+        Some(event)
+    }
+
+    fn flush(&mut self) {
+        if !self.text.is_empty() {
+            emit_event(
+                OutputMode::Jsonl,
+                "rx",
+                json!({"tsMs": self.first.as_millis() as u64, "data": self.text}),
+            );
+            self.text.clear();
+        }
+    }
+}
+
+fn resolve_serial_port(args: &SerialPortArgs) -> std::result::Result<SerialDevice, CommandFailure> {
     let devices = DeviceDiscovery::serial()?;
     select_serial_from_list(args.port.as_deref(), args.usb_sn.as_deref(), &devices)
 }
 
+/// Resolve explicit port identifiers first and reject ambiguous automatic choices.
 pub fn select_serial_from_list(
     port: Option<&str>,
     usb_sn: Option<&str>,
@@ -803,6 +847,42 @@ fn encode_optional_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_queue_preserves_the_first_chunk_and_reports_loss_after_drain() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let sender = MonitorSender {
+            tx,
+            overflow: Arc::default(),
+        };
+        let driver = sender.clone();
+        driver.publish(MonitorEvent::Bytes(vec![1]));
+        assert!(!sender.overflow.load(Ordering::Relaxed));
+        driver.publish(MonitorEvent::Bytes(vec![2]));
+        assert!(matches!(rx.try_recv(), Ok(MonitorEvent::Bytes(data)) if data == [1]));
+        driver.publish(MonitorEvent::Bytes(vec![3]));
+        assert!(sender.overflow.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn streaming_rx_has_a_deadline_and_timestamps_the_remaining_suffix() {
+        let mut batch = RxBatch::default();
+        let ms = Duration::from_millis;
+        batch.push("a", ms(5));
+        batch.push("b\n后", ms(25));
+        assert_eq!(
+            batch.take_ready(ms(25)),
+            Some(json!({"tsMs":5,"data":"ab\n"}))
+        );
+        batch.push("续", ms(74));
+        assert_eq!(batch.wait(ms(74)), ms(1));
+        assert_eq!(batch.take_ready(ms(74)), None);
+        assert_eq!(
+            batch.take_ready(ms(75)),
+            Some(json!({"tsMs":25,"data":"后续"}))
+        );
+        assert_eq!(batch.wait(ms(80)), ms(50));
+    }
 
     #[test]
     fn first_serial_limit_trims_the_read_and_excludes_later_matches() {

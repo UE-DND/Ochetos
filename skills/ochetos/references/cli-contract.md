@@ -26,7 +26,7 @@ Intermediate lines omit `schemaVersion`; only terminal `event: "result"` include
 | `tx` | `{tsMs, data, bytes}` |
 | `result` | Terminal envelope (`schemaVersion`, `event`, `ok`, `command`, `data`?, `error`?) |
 
-A closed output pipe returns exit code 1 if the command otherwise succeeded. A command that already failed keeps its exit code and reports the error on stderr. Check the target state before retrying a write if output was lost.
+A closed output pipe returns exit code 1 if the command otherwise succeeded. A command that already failed keeps its exit code and reports the error on stderr. A serial receive queue overflow reports `io`. Check the target state before retrying a write if output was lost.
 
 ## Payload Shapes
 
