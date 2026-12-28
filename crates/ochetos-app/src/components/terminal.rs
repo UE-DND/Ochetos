@@ -10,8 +10,8 @@ use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::Line;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::Config;
 use alacritty_terminal::term::cell::{Cell, Flags as CellFlags};
+use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::tty::{self, Options as PtyOptions, Shell as PtyShell};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
 use gpui_kit::component::alert::Alert;
@@ -942,7 +942,17 @@ fn relative_luminance(color: Hsla) -> f32 {
     0.072_175f32.mul_add(blue, 0.212_672_9f32.mul_add(red, 0.715_152_2 * green))
 }
 
-fn key_bytes(ev: &KeyDownEvent) -> Option<Vec<u8>> {
+fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        // Embedded control sequences must not terminate the paste early.
+        let text = text.replace(['\x1b', '\u{9b}', '\x03'], "");
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+fn key_bytes(ev: &KeyDownEvent, mode: TermMode) -> Option<Vec<u8>> {
     let ks = &ev.keystroke;
     if ks.modifiers.control && ks.key.len() == 1 {
         let ch = ks.key.bytes().next()?;
@@ -966,7 +976,22 @@ fn key_bytes(ev: &KeyDownEvent) -> Option<Vec<u8>> {
             _ => {}
         }
     }
+    if mode.contains(TermMode::APP_CURSOR) {
+        let code = match ks.key.as_str() {
+            "up" => Some(b'A'),
+            "down" => Some(b'B'),
+            "right" => Some(b'C'),
+            "left" => Some(b'D'),
+            "home" => Some(b'H'),
+            "end" => Some(b'F'),
+            _ => None,
+        };
+        if let Some(code) = code {
+            return Some(vec![0x1b, b'O', code]);
+        }
+    }
     match ks.key.as_str() {
+        "tab" if ks.modifiers.shift => Some(b"\x1b[Z".to_vec()),
         "enter" => Some(b"\r".to_vec()),
         "backspace" => Some(vec![0x7f]),
         "tab" => Some(b"\t".to_vec()),
@@ -1127,6 +1152,10 @@ impl Render for ProjectTerminalView {
                 if !view.focus_handle.is_focused(window) {
                     return;
                 }
+                let Some(pty) = view.pty.as_ref().filter(|pty| pty.exited.is_none()) else {
+                    return;
+                };
+                let mode = *pty.term.lock().mode();
                 if (ev.keystroke.modifiers.platform
                     || (cfg!(target_os = "windows")
                         && ev.keystroke.modifiers.control
@@ -1136,12 +1165,12 @@ impl Render for ProjectTerminalView {
                     if let Some(item) = cx.read_from_clipboard()
                         && let Some(text) = item.text()
                     {
-                        this_key.update(cx, |v, cx| v.write_bytes(text.as_bytes(), cx));
+                        this_key.update(cx, |v, cx| v.write_bytes(&paste_bytes(&text, mode), cx));
                         cx.stop_propagation();
                     }
                     return;
                 }
-                if let Some(bytes) = key_bytes(ev) {
+                if let Some(bytes) = key_bytes(ev, mode) {
                     this_key.update(cx, |v, cx| v.write_bytes(&bytes, cx));
                     cx.stop_propagation();
                 }
@@ -1283,6 +1312,30 @@ mod tests {
     }
 
     #[test]
+    fn terminal_paste_and_navigation_respect_application_modes() {
+        let mode = TermMode::BRACKETED_PASTE | TermMode::APP_CURSOR;
+        assert_eq!(
+            paste_bytes("one\r\ntwo\n", TermMode::empty()),
+            b"one\rtwo\r"
+        );
+        assert_eq!(
+            paste_bytes("a\x1b[201~\x03b\n", mode),
+            b"\x1b[200~a[201~b\n\x1b[201~"
+        );
+        let up = key_event("up", Modifiers::default());
+        assert_eq!(key_bytes(&up, mode).unwrap(), b"\x1bOA");
+        assert_eq!(key_bytes(&up, TermMode::default()).unwrap(), b"\x1b[A");
+        let backtab = key_event(
+            "tab",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(key_bytes(&backtab, mode).unwrap(), b"\x1b[Z");
+    }
+
+    #[test]
     fn transcript_joins_soft_wraps_preserves_marks_and_hides_concealed_cells() {
         let mut term = Term::new(
             Config::default(),
@@ -1333,21 +1386,42 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(key_bytes(&key_event("backspace", cmd)), Some(vec![0x15]));
-        assert_eq!(key_bytes(&key_event("left", cmd)), Some(vec![0x01]));
-        assert_eq!(key_bytes(&key_event("right", cmd)), Some(vec![0x05]));
-        assert_eq!(key_bytes(&key_event("k", cmd)), None);
+        assert_eq!(
+            key_bytes(&key_event("backspace", cmd), TermMode::default()),
+            Some(vec![0x15])
+        );
+        assert_eq!(
+            key_bytes(&key_event("left", cmd), TermMode::default()),
+            Some(vec![0x01])
+        );
+        assert_eq!(
+            key_bytes(&key_event("right", cmd), TermMode::default()),
+            Some(vec![0x05])
+        );
+        assert_eq!(key_bytes(&key_event("k", cmd), TermMode::default()), None);
 
         assert_eq!(
-            key_bytes(&key_event("backspace", alt)),
+            key_bytes(&key_event("backspace", alt), TermMode::default()),
             Some(b"\x1b\x7f".to_vec())
         );
-        assert_eq!(key_bytes(&key_event("left", alt)), Some(b"\x1bb".to_vec()));
-        assert_eq!(key_bytes(&key_event("right", alt)), Some(b"\x1bf".to_vec()));
-
-        assert_eq!(key_bytes(&key_event("c", ctrl)), Some(vec![0x03]));
         assert_eq!(
-            key_bytes(&key_event("backspace", Modifiers::default())),
+            key_bytes(&key_event("left", alt), TermMode::default()),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&key_event("right", alt), TermMode::default()),
+            Some(b"\x1bf".to_vec())
+        );
+
+        assert_eq!(
+            key_bytes(&key_event("c", ctrl), TermMode::default()),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            key_bytes(
+                &key_event("backspace", Modifiers::default()),
+                TermMode::default()
+            ),
             Some(vec![0x7f])
         );
     }
