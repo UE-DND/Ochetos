@@ -542,6 +542,35 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
         .unwrap();
     assert_eq!(erased, WorkflowOutcome::FlashErased);
 
+    let failed_ctx = WorkflowContext {
+        cube: Some(support::mock_cube_cli(
+            &cube_home,
+            HashMap::from([("MOCK_VERIFY_ERROR".into(), "1".into())]),
+        )),
+        ..ctx_confirmed.clone()
+    };
+    events.borrow_mut().clear();
+    let failed = workflow
+        .execute(
+            WorkflowAction::Flash {
+                file: bin_file.clone(),
+                address: Some(0x0800_0000),
+                standalone: true,
+            },
+            &failed_ctx,
+            &interaction,
+            &cancel,
+            &log,
+        )
+        .unwrap_err();
+    assert_eq!(
+        failed.code(),
+        ochetos_core::error::ErrorCode::FlashUnverified
+    );
+    assert!(events.borrow().ends_with(&[
+        WorkflowEvent::WriteEnded,
+        WorkflowEvent::FlashProgress(failed.flash_progress().unwrap())
+    ]));
     let flashed_bin = workflow
         .execute(
             WorkflowAction::Flash {

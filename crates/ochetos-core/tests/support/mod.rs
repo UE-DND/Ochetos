@@ -320,6 +320,11 @@ fn main() {
             return;
         }
         if args.iter().any(|a| a == "--write" || a == "-w" || a == "--download" || a == "-d") {
+            if std::env::var_os("MOCK_VERIFY_ERROR").is_some() {
+                println!("Download verified successfully");
+                eprintln!("Error : verification error");
+                return;
+            }
             println!("File download complete\nDownload verified successfully\n100%");
             return;
         }

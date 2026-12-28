@@ -209,8 +209,8 @@ impl STM32Workflow {
                     address,
                     standalone,
                 });
-                self.flash(&file, address, &target, interaction, cancel, log)?;
-                Ok(WorkflowOutcome::Flashed)
+                self.flash(&file, address, &target, interaction, cancel, log)
+                    .map(|()| WorkflowOutcome::Flashed)
             }
             WorkflowAction::ResetTarget
             | WorkflowAction::EraseFlash
@@ -349,6 +349,7 @@ impl STM32Workflow {
             selected: selected_target.clone(),
         });
 
+        cancel.check()?;
         if inspecting {
             return Ok(WorkflowOutcome::Inspected(selection.targets.len()));
         }
@@ -362,6 +363,7 @@ impl STM32Workflow {
             usage: None,
         });
 
+        cancel.check()?;
         let Some(ref target) = target else {
             return Ok(WorkflowOutcome::Built(elf));
         };
@@ -400,6 +402,12 @@ impl STM32Workflow {
             interaction.select_flash_connection(method)?.0
         };
 
+        if connection.flash_method() != method {
+            return Err(OchetosError::coded(
+                ErrorCode::TargetChanged,
+                "core.cube.targetChanged",
+            ));
+        }
         Ok(FlashTarget {
             connection,
             cube: Self::require_cube(context)?.clone(),
@@ -415,6 +423,7 @@ impl STM32Workflow {
         cancel: &CancelToken,
         log: &ToolLog,
     ) -> Result<(CubeProgrammer, ChipInformation)> {
+        cancel.check()?;
         interaction.prepare_programmer_connection(&target.connection, cancel)?;
         let cube = (self.programmer_factory)(target.cube.clone());
         interaction.receive(WorkflowEvent::Stage(WorkflowStage::ReadingChip));
@@ -457,8 +466,8 @@ impl STM32Workflow {
     ) -> Result<()> {
         cancel.check()?;
         let (cube, info) = self.connect_and_read_chip(target, interaction, cancel, log)?;
-        image.validate_internal_flash(info.flash_bytes)?;
         cancel.check()?;
+        image.validate_internal_flash(info.flash_bytes)?;
 
         interaction.receive(WorkflowEvent::Stage(WorkflowStage::Writing));
         {
@@ -486,6 +495,7 @@ impl STM32Workflow {
             }));
         }
 
+        cancel.check()?;
         match target.connection {
             ChipConnection::Swd(_) => {
                 interaction.receive(WorkflowEvent::Stage(WorkflowStage::Resetting));
@@ -543,6 +553,7 @@ impl STM32Workflow {
             ));
         }
         let (cube, info) = self.connect_and_read_chip(&target, interaction, cancel, log)?;
+        cancel.check()?;
         match action {
             WorkflowAction::ResetTarget => {
                 interaction.receive(WorkflowEvent::Stage(WorkflowStage::ResettingTarget));
@@ -550,7 +561,6 @@ impl STM32Workflow {
                 Ok(WorkflowOutcome::TargetReset)
             }
             WorkflowAction::EraseFlash => {
-                cancel.check()?;
                 interaction.receive(WorkflowEvent::Stage(WorkflowStage::Erasing));
                 let _guard = std::mem::DropGuard::new(interaction, |host| {
                     host.receive(WorkflowEvent::WriteEnded);
