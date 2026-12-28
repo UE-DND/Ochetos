@@ -384,17 +384,17 @@ impl SwdModeArg {
 }
 
 #[derive(Args, Debug, Clone, Default)]
+#[command(group(clap::ArgGroup::new("monitor_stop").multiple(true).args(["monitor_duration", "monitor_until"])))]
 pub struct MonitorAfterFlashArgs {
     /// Capture serial output after flashing for this duration (e.g. 500ms, 3s).
-    #[arg(id = "monitor_duration", long = "monitor-duration", value_name = "DUR", value_parser = parse_duration, group = "monitor_stop")]
+    #[arg(id = "monitor_duration", long = "monitor-duration", value_name = "DUR", value_parser = parse_duration)]
     pub duration: Option<Duration>,
     /// Capture serial output after flashing until this substring appears.
     #[arg(
         id = "monitor_until",
         long = "monitor-until",
         value_name = "TEXT",
-        value_parser = clap::builder::NonEmptyStringValueParser::new(),
-        group = "monitor_stop"
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
     )]
     pub until: Option<String>,
     /// Serial port for post-flash monitoring (defaults to the unique USB serial port).

@@ -519,6 +519,7 @@ pub fn project(
             monitor,
         } => {
             let cmd = "project.run";
+            let monitor_settings = with_cmd(cmd, monitor.settings())?;
             let requested = with_cmd(cmd, hw.requested_method())?;
             let dir = with_cmd(cmd, resolve_project_dir(build.project.as_deref()))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
@@ -563,10 +564,6 @@ pub fn project(
             let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             cfg.flash = method;
             with_cmd(cmd, cfg.validate())?;
-            let pending_monitor = with_cmd(
-                cmd,
-                PendingSerialMonitor::prepare(&monitor, matches!(method, FlashMethod::Swd)),
-            )?;
             let identify_logs = StreamLogs::new(mode, true, false, None);
             let confirmed = with_cmd(
                 cmd,
@@ -583,6 +580,15 @@ pub fn project(
             )
             .map_err(|f| attach_log_tail(f, mode, true, &identify_logs))?;
 
+            with_cmd(cmd, cancel.check())?;
+            let pending_monitor = with_cmd(
+                cmd,
+                PendingSerialMonitor::prepare(
+                    *monitor,
+                    monitor_settings,
+                    method == FlashMethod::Swd,
+                ),
+            )?;
             let mut initial_state = WorkflowCapture::default();
             if mode == OutputMode::Jsonl {
                 initial_state.last_chip = Some((connection.clone(), confirmed.chip.clone()));
@@ -709,6 +715,7 @@ pub fn flash(
             monitor,
         } => {
             let cmd = "flash.write";
+            let monitor_settings = with_cmd(cmd, monitor.settings())?;
             if addr.is_some()
                 && !file
                     .extension()
@@ -733,10 +740,6 @@ pub fn flash(
                 ..Default::default()
             };
             with_cmd(cmd, cfg.validate())?;
-            let pending_monitor = with_cmd(
-                cmd,
-                PendingSerialMonitor::prepare(&monitor, matches!(method, FlashMethod::Swd)),
-            )?;
             let identify_logs = StreamLogs::new(mode, true, false, None);
             let confirmed = with_cmd(
                 cmd,
@@ -752,6 +755,15 @@ pub fn flash(
                 ),
             )
             .map_err(|f| attach_log_tail(f, mode, true, &identify_logs))?;
+            with_cmd(cmd, cancel.check())?;
+            let pending_monitor = with_cmd(
+                cmd,
+                PendingSerialMonitor::prepare(
+                    *monitor,
+                    monitor_settings,
+                    method == FlashMethod::Swd,
+                ),
+            )?;
             let mut initial_state = WorkflowCapture::default();
             if mode == OutputMode::Jsonl {
                 initial_state.last_chip = Some((connection.clone(), confirmed.chip.clone()));

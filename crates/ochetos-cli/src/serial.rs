@@ -3,7 +3,9 @@ use crate::args::{
     SerialConfigArgs, SerialPortArgs, SerialSendPayloadArgs, TargetArgs,
 };
 use crate::commands::{ensure_tools, flash_options, inst_cube};
-use crate::output::{CommandFailure, OutputMode, emit_event, insert_opt, serial_device_json};
+use crate::output::{
+    CommandFailure, OutputMode, check_output, emit_event, insert_opt, serial_device_json,
+};
 use crate::target::resolve_flash_connection;
 use ochetos_core::cli_support::read_line_cancellable;
 use ochetos_core::command_runner::{CancelToken, ToolLog};
@@ -11,7 +13,7 @@ use ochetos_core::cube_cli::ChipConnection;
 use ochetos_core::error::{ErrorCode, OchetosError, Result};
 use ochetos_core::hardware::{DeviceDiscovery, SerialConnection, SerialDecoder, SerialDevice};
 use ochetos_core::l10n;
-use ochetos_core::project::{FlashMethod, Parity, ProjectConfiguration, SerialSettings};
+use ochetos_core::project::{FlashMethod, ProjectConfiguration, SerialSettings};
 use ochetos_core::serial_traffic::{SerialCommand, SerialFormat, SerialHexView};
 use ochetos_core::stm32_workflow::{
     STM32Workflow, WorkflowAction, WorkflowContext, WorkflowEvent, WorkflowInteraction,
@@ -73,30 +75,38 @@ pub struct PendingSerialMonitor {
     open: Option<OpenSerial>,
 }
 
+impl MonitorAfterFlashArgs {
+    /// Validate monitoring settings before building or accessing a device.
+    pub fn settings(&self) -> Result<SerialSettings> {
+        let mut settings = SerialSettings::default();
+        if let Some(baud) = self.baud {
+            settings.baud = baud;
+            settings.validate()?;
+        }
+        Ok(settings)
+    }
+}
+
 impl PendingSerialMonitor {
+    /// Reserve the port only after target confirmation. SWD can capture early boot output.
     pub fn prepare(
-        args: &MonitorAfterFlashArgs,
+        args: MonitorAfterFlashArgs,
+        settings: SerialSettings,
         open_before_flash: bool,
     ) -> std::result::Result<Option<Self>, CommandFailure> {
         if args.duration.is_none() && args.until.is_none() {
             return Ok(None);
         }
         let port_args = SerialPortArgs {
-            port: args.port.clone(),
+            port: args.port,
             usb_sn: None,
         };
         let device = resolve_serial_port(&port_args)?;
-        let settings = SerialSettings {
-            baud: args.baud.unwrap_or(115_200),
-            parity: Parity::None,
-            stop_bits: 1,
-        };
-        settings.validate()?;
         let stop = StopSpec {
             duration: args.duration,
             lines: None,
             bytes: None,
-            until: args.until.clone(),
+            until: args.until,
             until_regex: None,
         };
         let open = if open_before_flash {
@@ -112,14 +122,17 @@ impl PendingSerialMonitor {
         }))
     }
 
+    /// Capture serial output after a verified flash, reopening a shared UART if needed.
     pub fn finish(
-        mut self,
+        self,
         mode: OutputMode,
         cancel: &CancelToken,
     ) -> std::result::Result<Value, CommandFailure> {
-        let open = match self.open.take() {
+        cancel.check()?;
+        check_output()?;
+        let open = match self.open {
             Some(already) => already,
-            None => OpenSerial::open(self.device.clone(), &self.settings)?,
+            None => OpenSerial::open(self.device, &self.settings)?,
         };
         monitor_open(
             open,
@@ -133,14 +146,6 @@ impl PendingSerialMonitor {
             cancel,
         )
         .map_err(CommandFailure::from_error)
-    }
-}
-
-impl Drop for PendingSerialMonitor {
-    fn drop(&mut self) {
-        if let Some(ref open) = self.open {
-            open.close();
-        }
     }
 }
 

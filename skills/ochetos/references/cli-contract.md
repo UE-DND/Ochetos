@@ -56,6 +56,7 @@ A closed output pipe returns exit code 1 if the command otherwise succeeded. A c
 - Identify and confirm before standalone `flash write`, `project run`, or `flash erase`.
 - Use a 32-bit `--addr 0x...` for raw `.bin` files only. ELF and HEX files carry their own addresses.
 - Select one transport per operation. SWD options, DFU serial numbers and UART options imply their transport and must agree with `--method`. Choose either `--port` or `--usb-sn`. Reset requires SWD.
+- Combine `--monitor-until` with `--monitor-duration` to bound the wait for boot output after flashing. A missed match exits with code 124.
 - Use a positive `--timeout` for `cube` and `exec`.
 - Project `CMakeLists.txt` and preset files remain read-only.
 - Error codes are locale-independent; `--lang` only affects `error.message`.

@@ -576,6 +576,40 @@ fn contradictory_device_and_image_options_fail_before_tool_discovery() {
     }
 }
 
+#[test]
+fn post_flash_match_can_have_a_deadline_but_port_alone_is_rejected() {
+    for (flags, code) in [
+        (
+            &[
+                "--monitor-until",
+                "Ready",
+                "--monitor-duration",
+                "3s",
+                "--monitor-port",
+                "COM5",
+            ][..],
+            "missing_bin_address",
+        ),
+        (&["--monitor-port", "COM5"], "invalid_args"),
+    ] {
+        let root = TempDir::new("monitor");
+        let file = root.path().join("app.bin");
+        std::fs::write(&file, [0x33]).unwrap();
+        let out = ochetos_bin()
+            .args(["--json", "flash", "write", "--file"])
+            .arg(file)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(
+            parse_single_json(&out.stdout)["error"]["code"],
+            code,
+            "{out:?}"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn invalid_unicode_text_argument_preserves_json_errors() {
@@ -591,6 +625,36 @@ fn invalid_unicode_text_argument_preserves_json_errors() {
         parse_single_json(&out.stdout)["error"]["code"],
         "invalid_args"
     );
+}
+
+#[test]
+fn invalid_monitor_baud_fails_before_build_or_firmware_access() {
+    let root = TempDir::new("monitor-settings");
+    for (command, args) in [
+        (
+            "project.run",
+            &["project", "run", "--project", "missing-project"][..],
+        ),
+        ("flash.write", &["flash", "write", "--file", "missing.bin"]),
+    ] {
+        let out = ochetos_bin()
+            .args(["--json", "--lang", "en", "--toolchain-dir"])
+            .arg(root.path())
+            .args(args)
+            .args(["--monitor-duration", "1s", "--monitor-baud", "123"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let result = parse_single_json(&out.stdout);
+        assert_eq!(result["command"], command);
+        assert_eq!(result["error"]["code"], "invalid_config");
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("baud")
+        );
+    }
 }
 
 #[test]
