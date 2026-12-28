@@ -35,3 +35,34 @@ fn complete_utf8_len(bytes: &[u8]) -> usize {
     }
     end
 }
+
+/// Publishes a fully written, synced file by renaming a sibling temporary
+/// file. Cleans up on failure without modifying the previous destination.
+pub fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> error::Result<()> {
+    use crate::error::OchetosError;
+    use std::fs::File;
+    use std::io::Write as _;
+    use uuid::Uuid;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| OchetosError::tr("core.io.invalidFilePath"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4()));
+    let file = File::create_new(&tmp)?;
+    let cleanup = std::mem::DropGuard::new(&tmp, |file| {
+        if let Err(err) = std::fs::remove_file(file)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("{}: {err}", file.display());
+        }
+    });
+    // Drop the file before cleanup on write errors, including on Windows.
+    let mut file = file;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    std::mem::DropGuard::dismiss(cleanup);
+    Ok(())
+}

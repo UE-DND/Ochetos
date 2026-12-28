@@ -1,5 +1,5 @@
+use crate::atomic_write_bytes;
 use crate::command_runner::{CancelToken, CommandRunner, ToolLog};
-use crate::cube_installation::atomic_write_bytes;
 use crate::error::{
     CommandResult, ErrorCode, FlashProgress, OchetosError, ResetState, Result, WriteState,
     ok_if_found, programming_deadline,
@@ -1323,12 +1323,13 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("Ochetos-{}", Uuid::new_v4()));
-        std::fs::create_dir(&dir)?;
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         }
+        #[cfg(target_os = "windows")]
+        std::fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
 

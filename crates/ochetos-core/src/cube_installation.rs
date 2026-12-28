@@ -1,3 +1,4 @@
+use crate::atomic_write_bytes;
 use crate::command_runner::{CancelToken, CommandRunner, ToolLog};
 use crate::cube_cli::CubeCLI;
 use crate::error::{ErrorCode, OchetosError, Result, ok_if_found};
@@ -368,24 +369,6 @@ pub fn sha256_file(path: &Path, cancel: &CancelToken) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
-}
-
-pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| OchetosError::Io("missing parent directory".into()))?;
-    std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4()));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(OchetosError::Io(err.to_string()));
-    }
-    Ok(())
 }
 
 fn local_file_path(url: &str) -> Option<PathBuf> {

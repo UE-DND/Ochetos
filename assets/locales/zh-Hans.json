@@ -211,6 +211,7 @@
   "core.image.truncatedLoadSegment": "ELF 加载段截断或大小无效。",
   "core.image.unknownFlashCapacity": "未能确认目标内部 Flash 容量，无法校验固件地址。",
   "core.image.unsupportedFormat": "请选择 ELF、Intel HEX 或 BIN 固件。",
+  "core.io.invalidFilePath": "请指定文件名和保存位置。",
   "core.project.invalidPresetName": "CMake 预设名称无效。",
   "core.project.invalidTargetName": "CMake 目标名称无效。",
   "core.project.invalidToolchainPath": "未使用预设时，CMake 工具链文件须为项目内的相对路径。",

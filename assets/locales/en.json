@@ -211,6 +211,7 @@
   "core.image.truncatedLoadSegment": "ELF load segment is truncated or has an invalid size.",
   "core.image.unknownFlashCapacity": "Cannot verify firmware addresses because the target internal Flash capacity is unknown.",
   "core.image.unsupportedFormat": "Select an ELF, Intel HEX, or BIN firmware file.",
+  "core.io.invalidFilePath": "Choose a file name and a folder to save the file.",
   "core.project.invalidPresetName": "Invalid CMake preset name.",
   "core.project.invalidTargetName": "Invalid CMake target name.",
   "core.project.invalidToolchainPath": "Without a preset, the CMake toolchain file must be a relative path inside the project.",

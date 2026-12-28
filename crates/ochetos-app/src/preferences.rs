@@ -7,8 +7,7 @@ use ochetos_core::serial_traffic::{SerialFormat, SerialLineEnding, SerialSnippet
 use ochetos_workbench::layout::WorkbenchLayout;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
@@ -212,28 +211,9 @@ impl PreferencesStore {
     pub fn save(&self) -> Result<()> {
         self.data.flash_preferences.configuration.validate()?;
         self.data.serial_preferences.configuration.validate()?;
-        if let Some(parent) = self.file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json =
             serde_json::to_vec_pretty(&self.data).map_err(|e| OchetosError::Io(e.to_string()))?;
-        let parent = self.file.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".settings-{}.tmp", Uuid::new_v4()));
-        let cleanup = std::mem::DropGuard::new(&tmp, |file| {
-            if let Err(err) = std::fs::remove_file(file)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("{}: {err}", file.display());
-            }
-        });
-        {
-            let mut f = std::fs::File::create_new(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &self.file)?;
-        std::mem::DropGuard::dismiss(cleanup);
-        Ok(())
+        ochetos_core::atomic_write_bytes(&self.file, &json)
     }
 }
 

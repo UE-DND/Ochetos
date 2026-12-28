@@ -1,9 +1,8 @@
+use crate::atomic_write_bytes;
 use crate::command_runner::{CancelToken, ToolLog};
 use crate::cube_bundles::{CubeBuildRuntime, CubeBundle, numeric_compare};
 use crate::cube_cli::CubeCLI;
-use crate::cube_installation::{
-    atomic_write_bytes, is_strict_subpath, path_is_contained, sha256_file,
-};
+use crate::cube_installation::{is_strict_subpath, path_is_contained, sha256_file};
 use crate::error::{ErrorCode, OchetosError, Result, ok_if_found};
 use crate::l10n;
 use crate::project::{CMakeSettings, ProjectConfiguration};
