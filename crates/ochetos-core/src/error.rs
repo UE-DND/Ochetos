@@ -58,7 +58,7 @@ pub enum OchetosError {
     #[error("{message}")]
     Coded { code: ErrorCode, message: String },
     /// Operation was cancelled cleanly before completion.
-    #[error("Operation cancelled.")]
+    #[error("{}", l10n::tr("status.cancelled"))]
     Cancelled,
     /// Process timed out; optional partial result preserves diagnostic logs.
     #[error("{message}")]
@@ -210,17 +210,27 @@ impl CommandResult {
     }
 
     pub fn require_success(&self, operation: &str) -> Result<()> {
+        const MAX_DETAIL: usize = 4096;
         if self.succeeded() {
             return Ok(());
         }
-        let source = if self.error_output.is_empty() {
-            &self.output
+        // A tool may emit a single multi-megabyte line. Keep the full output
+        // in the log, and fit the error summary to the last useful lines.
+        let stderr = self.error_output.trim_end();
+        let source = if stderr.is_empty() {
+            self.output.trim_end()
         } else {
-            &self.error_output
+            stderr
         };
-        let lines: Vec<&str> = source.lines().collect();
-        let tail_start = lines.len().saturating_sub(3);
-        let detail = lines[tail_start..].join("\n");
+        let start = source.ceil_char_boundary(source.len().saturating_sub(MAX_DETAIL));
+        let mut lines: Vec<_> = source[start..]
+            .lines()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(3)
+            .collect();
+        lines.reverse();
+        let detail = lines.join("\n");
         if detail.is_empty() {
             Err(OchetosError::tr_args(
                 "core.command.failedNoDetail",
@@ -273,4 +283,22 @@ pub fn programming_deadline(method: FlashMethod, bytes: usize) -> Duration {
         FlashMethod::Swd | FlashMethod::Dfu => 180 + bytes.div_ceil(65536) as u64,
     };
     Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_summary_keeps_useful_unicode_output_when_stderr_is_blank() {
+        let result = CommandResult {
+            status: 1,
+            output: format!("{}\n\nend\n\n\n\n", "故障".repeat(100_000)),
+            error_output: "   \r\n".into(),
+        };
+        let summary = result.require_success("build").unwrap_err().to_string();
+        assert!(summary.ends_with("故障\nend"));
+        assert!(summary.len() < 4200);
+        assert!(!summary.contains('�'));
+    }
 }
