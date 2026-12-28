@@ -109,6 +109,42 @@ fn configure_parses_presets_file_api_targets_and_builds_artifact() {
     assert!(artifact.starts_with(&selection.directory));
     assert!(artifact.is_file());
 
+    #[cfg(target_os = "macos")]
+    {
+        let api = selection.directory.join(".cmake");
+        fs::remove_dir_all(&api).unwrap();
+        std::os::unix::fs::symlink(&project, &api).unwrap();
+        assert!(
+            builder
+                .configure(&project, &settings, &cli, false, false, &cancel, &log)
+                .is_err()
+        );
+        assert!(!project.join("api").exists());
+        fs::remove_file(api).unwrap();
+    }
+    let marker = selection.directory.join(".ochetos-project");
+    let cmake_cache = selection.directory.join("CMakeCache.txt");
+    let foreign = format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", cube_home.display());
+    fs::write(&cmake_cache, &foreign).unwrap();
+    for owner in ["", project.to_str().unwrap()] {
+        fs::write(&marker, owner).unwrap();
+        assert!(
+            builder
+                .configure(&project, &settings, &cli, false, false, &cancel, &log)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&cmake_cache).unwrap(), foreign);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), owner);
+    }
+    fs::remove_file(cmake_cache).unwrap();
+    fs::write(&marker, "another-project").unwrap();
+    assert!(
+        builder
+            .configure(&project, &settings, &cli, false, false, &cancel, &log)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(marker).unwrap(), "another-project");
+
     // Bundle identity must still isolate caches when the managed Ninja changes.
     support::create_bundle_in_registry(&registry, "ninja", "1.12.1");
     let upgraded = builder
@@ -176,10 +212,17 @@ fn clean_all_caches_removes_only_identified_directories_and_preserves_other_entr
     fs::create_dir_all(&uppercase).unwrap();
     fs::create_dir_all(&unowned_hash).unwrap();
     fs::create_dir_all(&project).unwrap();
-    fs::write(first.join(".ochetos-project"), b"/project/one").unwrap();
+    fs::write(
+        first.join(".ochetos-project"),
+        project.join("one").to_str().unwrap(),
+    )
+    .unwrap();
     fs::write(
         second.join("CMakeCache.txt"),
-        b"CMAKE_HOME_DIRECTORY:INTERNAL=/project/two\n",
+        format!(
+            "CMAKE_HOME_DIRECTORY:INTERNAL={}\n",
+            project.join("two").display()
+        ),
     )
     .unwrap();
     fs::write(cache.join("notes.txt"), b"keep").unwrap();
@@ -194,6 +237,11 @@ fn clean_all_caches_removes_only_identified_directories_and_preserves_other_entr
         path
     };
 
+    fs::write(
+        unowned_hash.join("CMakeCache.txt"),
+        b"CMAKE_HOME_DIRECTORY:INTERNAL=\n",
+    )
+    .unwrap();
     let builder = CMakeBuild::new(&cache);
     let cancel = CancelToken::new();
 

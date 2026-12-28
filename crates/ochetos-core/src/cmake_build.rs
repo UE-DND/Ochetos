@@ -204,10 +204,10 @@ impl CMakeBuild {
         cancel: &CancelToken,
         log: &ToolLog,
     ) -> Result<Vec<String>> {
-        let has_presets = Self::PRESET_FILENAMES
-            .iter()
-            .any(|name| project.join(name).exists());
-        if !has_presets {
+        cancel.check()?;
+        if !project.join(Self::PRESET_FILENAMES[0]).try_exists()?
+            && !project.join(Self::PRESET_FILENAMES[1]).try_exists()?
+        {
             return Ok(Vec::new());
         }
         let result = cli.run(
@@ -280,30 +280,44 @@ impl CMakeBuild {
         let query = api.join("query");
         let input_stamp = reply.join(".ochetos-inputs");
 
-        if dunce::canonicalize(&directory).is_ok_and(|d| d != expected_dir) {
+        // Check each existing ancestor before creating any directories. Checking
+        // only the final query path would already have written through a link.
+        let expected_api = expected_dir.join(".cmake/api/v1");
+        for path in [
+            expected_dir.clone(),
+            expected_dir.join(".cmake"),
+            expected_dir.join(".cmake/api"),
+            expected_api.clone(),
+            expected_api.join("query"),
+            expected_api.join("reply"),
+        ] {
+            if let Some(meta) = ok_if_found(path.symlink_metadata())?
+                && (!meta.is_dir() || dunce::canonicalize(&path)? != path)
+            {
+                return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
+            }
+        }
+        let owner = Self::cached_project_path(&directory)?;
+        if owner
+            .as_ref()
+            .is_some_and(|path| !paths_equal(path, &project))
+        {
             return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
         }
-
         if prefer_cached
             && !fresh
-            && Self::cached_project_path(&directory)?
-                .is_some_and(|cached| paths_equal(&cached, &project))
-            && let Ok(cached_stamp) = std::fs::read(&input_stamp)
-            && let Ok(Some(index)) = Self::file_api_index(&reply)
-            && Self::input_fingerprint(&index, &reply, &project, None, cancel)
-                .ok()
-                .flatten()
-                .as_deref()
+            && owner.is_some()
+            && let Some(cached_stamp) = ok_if_found(std::fs::read(&input_stamp))?
+            && let Some(index) = Self::file_api_index(&reply)?
+            && Self::input_fingerprint(&index, &reply, &project, None, cancel)?.as_deref()
                 == Some(cached_stamp.as_slice())
         {
+            cancel.check()?;
             return Self::selection(&index.model, &reply, &project, &directory, &runtime);
         }
 
         cancel.check()?;
         std::fs::create_dir_all(&query)?;
-        if !path_is_contained(&query, &directory) {
-            return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
-        }
         atomic_write_bytes(
             &directory.join(Self::OWNERSHIP_FILE),
             project.to_string_lossy().as_bytes(),
@@ -311,9 +325,7 @@ impl CMakeBuild {
         for req in ["codemodel-v2", "toolchains-v1", "cmakeFiles-v1"] {
             atomic_write_bytes(&query.join(req), b"")?;
         }
-        if reply.exists() {
-            std::fs::remove_dir_all(&reply)?;
-        }
+        ok_if_found(std::fs::remove_dir_all(&reply))?;
 
         let mut args = vec!["cmake".to_owned()];
         if fresh {
@@ -351,11 +363,15 @@ impl CMakeBuild {
             .cli
             .run(&args, Some(&project), None, cancel, log)?
             .require_success(&l10n::tr("core.cmake.opConfigure"))?;
+        if ok_if_found(dunce::canonicalize(&reply))?
+            .is_some_and(|resolved| resolved != expected_api.join("reply"))
+        {
+            return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
+        }
         let index = Self::require_file_api_index(&reply)?;
         let selection = Self::selection(&index.model, &reply, &project, &directory, &runtime)?;
-        if path_is_contained(&reply, &directory)
-            && let Some(stamp) =
-                Self::input_fingerprint(&index, &reply, &project, Some(configure_started), cancel)?
+        if let Some(stamp) =
+            Self::input_fingerprint(&index, &reply, &project, Some(configure_started), cancel)?
         {
             atomic_write_bytes(&input_stamp, &stamp)?;
         }
@@ -410,6 +426,7 @@ impl CMakeBuild {
 
     /// Removes identified build directories belonging to `project` from Ochetos's cache.
     pub fn clean_cache(&self, project: &Path, cancel: &CancelToken) -> Result<()> {
+        cancel.check()?;
         let project_canon = dunce::canonicalize(project)?;
         self.remove_cache_entries(cancel, |path| {
             Ok(Self::cached_project_path(path)?
@@ -433,6 +450,7 @@ impl CMakeBuild {
         cancel: &CancelToken,
         mut should_remove: impl FnMut(&Path) -> Result<bool>,
     ) -> Result<usize> {
+        cancel.check()?;
         let Some(root) = ok_if_found(dunce::canonicalize(&self.cache))? else {
             return Ok(0);
         };
@@ -459,6 +477,7 @@ impl CMakeBuild {
                 continue;
             }
             if should_remove(&path)? {
+                cancel.check()?;
                 std::fs::remove_dir_all(&path)?;
                 removed += 1;
             }
@@ -468,40 +487,50 @@ impl CMakeBuild {
 
     fn cached_project_path(directory: &Path) -> Result<Option<PathBuf>> {
         const PREFIX: &str = "CMAKE_HOME_DIRECTORY:INTERNAL=";
-        if let Some(path) = ok_if_found(std::fs::read_to_string(
-            directory.join(Self::OWNERSHIP_FILE),
-        ))? && !path.is_empty()
-        {
-            return Ok(Some(PathBuf::from(path)));
+        // A stale or empty marker must not mask another project's CMake cache.
+        let mut owner: Option<PathBuf> = None;
+        for name in [Self::OWNERSHIP_FILE, "CMakeCache.txt"] {
+            let file = directory.join(name);
+            let Some(meta) = ok_if_found(file.symlink_metadata())? else {
+                continue;
+            };
+            if !meta.is_file() {
+                return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
+            }
+            let contents = std::fs::read_to_string(file)?;
+            let path = if name == Self::OWNERSHIP_FILE {
+                Some(contents.as_str())
+            } else {
+                contents.lines().find_map(|line| line.strip_prefix(PREFIX))
+            };
+            let Some(path) = path.filter(|s| !s.trim().is_empty()).map(Path::new) else {
+                continue;
+            };
+            if !path.is_absolute() || owner.as_ref().is_some_and(|p| !paths_equal(p, path)) {
+                return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
+            }
+            owner.get_or_insert_with(|| path.to_owned());
         }
-        let Some(contents) =
-            ok_if_found(std::fs::read_to_string(directory.join("CMakeCache.txt")))?
-        else {
-            return Ok(None);
-        };
-        Ok(contents
-            .lines()
-            .find_map(|line| line.strip_prefix(PREFIX))
-            .map(PathBuf::from))
+        Ok(owner)
     }
 
     fn file_api_index(reply: &Path) -> Result<Option<IndexedModel>> {
         let Some(entries) = ok_if_found(std::fs::read_dir(reply))? else {
             return Ok(None);
         };
-        let mut names: Vec<String> = entries
-            .filter_map(std::result::Result::ok)
-            .filter_map(|e| {
-                let s = e.file_name().to_string_lossy().into_owned();
-                (s.starts_with("index-")
-                    && Path::new(&s)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
-                .then_some(s)
-            })
-            .collect();
-        names.sort_by(|a, b| b.cmp(a));
-        let Some(name) = names.into_iter().next() else {
+        let mut latest = None;
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with("index-")
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                && latest.as_ref().is_none_or(|previous| name > *previous)
+            {
+                latest = Some(name);
+            }
+        }
+        let Some(name) = latest else {
             return Ok(None);
         };
         let model: IndexJson = load_json(&Self::json_file(&name, reply)?)?;
@@ -549,10 +578,10 @@ impl CMakeBuild {
             } else {
                 project.join(input_path)
             };
-            let Ok(resolved) = dunce::canonicalize(&candidate) else {
+            let Some(resolved) = ok_if_found(dunce::canonicalize(&candidate))? else {
                 return Ok(None);
             };
-            let Ok(meta) = std::fs::metadata(&resolved) else {
+            let Some(meta) = ok_if_found(std::fs::metadata(&resolved))? else {
                 return Ok(None);
             };
             if !meta.is_file() {
@@ -560,7 +589,7 @@ impl CMakeBuild {
             }
             if let Some(since) = unchanged_since
                 && input.is_generated != Some(true)
-                && !meta.modified().is_ok_and(|m| m <= since)
+                && meta.modified()? > since
             {
                 return Ok(None);
             }
@@ -703,14 +732,14 @@ impl CMakeBuild {
 
         for name in Self::PRESET_FILENAMES {
             let file = project.join(name);
-            if file.exists() {
+            if file.try_exists()? {
                 identity.push(sha256_file(&file, cancel)?);
             }
         }
         if let Some(tc) = toolchain {
             match sha256_file(tc, cancel) {
                 Ok(digest) => identity.push(digest),
-                Err(OchetosError::Io(_)) if !tc.exists() => {
+                Err(OchetosError::Io(_)) if !tc.try_exists()? => {
                     let display = options.toolchain_file.clone().unwrap_or_else(|| {
                         tc.file_name()
                             .map_or_default(|n| n.to_string_lossy().into_owned())
