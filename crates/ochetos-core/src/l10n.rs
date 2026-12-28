@@ -32,17 +32,24 @@ impl AppLanguage {
     }
 
     fn resolve_from_tag(tag: &str) -> &'static str {
-        let lower = tag.to_ascii_lowercase();
-        if lower.starts_with("zh")
-            && !lower.contains("hant")
-            && !lower.contains("tw")
-            && !lower.contains("hk")
-            && !lower.contains("mo")
+        let mut parts = tag.split(['-', '_', '.', '@']);
+        if !parts
+            .next()
+            .is_some_and(|language| language.eq_ignore_ascii_case("zh"))
         {
-            "zh-Hans"
-        } else {
-            "en"
+            return "en";
         }
+        for part in parts {
+            if part.len() == 1 {
+                break;
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "hans" => return "zh-Hans",
+                "hant" | "tw" | "hk" | "mo" => return "en",
+                _ => {}
+            }
+        }
+        "zh-Hans"
     }
 }
 
@@ -113,11 +120,25 @@ pub fn tr_args(key: &str, args: &[&str]) -> String {
 /// Translates `key` for `lang` with positional `{0}`, `{1}`, ... arguments.
 #[must_use]
 pub fn tr_args_with_lang(key: &str, args: &[&str], lang: AppLanguage) -> String {
-    let mut text = tr_with_lang(key, lang);
-    for (idx, val) in args.iter().enumerate() {
-        let placeholder = format!("{{{idx}}}");
-        text = text.replace(&placeholder, val);
+    // Only expand tokens in the template. File names and tool output can
+    // themselves contain literal braces or the text of another placeholder.
+    let template = tr_with_lang(key, lang);
+    let mut text = String::with_capacity(template.len());
+    let mut rest = template.as_str();
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        text.push_str(prefix);
+        if let Some((number, after)) = tail.split_once('}')
+            && let Ok(index) = number.parse::<usize>()
+            && let Some(value) = args.get(index)
+        {
+            text.push_str(value);
+            rest = after;
+        } else {
+            text.push('{');
+            rest = tail;
+        }
     }
+    text.push_str(rest);
     text
 }
 
@@ -153,6 +174,9 @@ fn resolve_platform_tokens(template: &str, code: &str) -> String {
     } else {
         ("Ctrl+", "Ctrl+Shift+", "Ctrl+Alt+")
     };
+    if !template.contains('{') {
+        return template.to_owned();
+    }
     template
         .replace("{fileManager}", file_manager)
         .replace("{shiftMod}", shift_mod)
@@ -193,6 +217,26 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn file_names_and_tool_output_are_not_reinterpreted_as_placeholders() {
+        let text = tr_args_with_lang(
+            "error.configLoad",
+            &["folder/{1}.json", "bad {0}"],
+            AppLanguage::English,
+        );
+        assert_eq!(text, "Could not load settings at folder/{1}.json. bad {0}");
+    }
+
+    #[test]
+    fn script_precedes_region_and_locale_extensions_do_not_override_it() {
+        for tag in ["zh-Hans-HK", "zh_CN.UTF-8", "zh-CN-u-co-stroke-x-mo"] {
+            assert_eq!(AppLanguage::resolve_from_tag(tag), "zh-Hans");
+        }
+        for tag in ["zh-Hant-CN", "zh_TW", "zhx", "en-US"] {
+            assert_eq!(AppLanguage::resolve_from_tag(tag), "en");
+        }
     }
 
     #[test]
