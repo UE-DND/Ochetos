@@ -7,6 +7,7 @@ use ochetos_workbench::BuildDiagnosticLocation;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::Write;
+use std::sync::OnceLock;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -178,6 +179,7 @@ pub fn emit_event(mode: OutputMode, event: &str, payload: Value) {
     write_json_line(&Value::Object(obj));
 }
 
+/// Emit the terminal success envelope for structured output.
 pub fn emit_success(mode: OutputMode, command: &str, data: &Value) {
     match mode {
         OutputMode::Json => write_json_line(&success_envelope(command, data)),
@@ -194,7 +196,12 @@ pub fn emit_success(mode: OutputMode, command: &str, data: &Value) {
     }
 }
 
+/// Preserve the command error on stderr if its structured output pipe has closed.
 pub fn emit_failure(mode: OutputMode, failure: &CommandFailure) {
+    if mode == OutputMode::Human || OUTPUT_ERROR.get().is_some() {
+        let _ = writeln!(std::io::stderr(), "{}", failure.error);
+        return;
+    }
     let err_json = error_json(&failure.error);
     let mut obj = serde_json::Map::new();
     obj.insert("schemaVersion".into(), json!(SCHEMA_VERSION));
@@ -209,11 +216,9 @@ pub fn emit_failure(mode: OutputMode, failure: &CommandFailure) {
         obj.insert("data".into(), (**data).clone());
     }
     obj.insert("error".into(), err_json);
-    match mode {
-        OutputMode::Json | OutputMode::Jsonl => write_json_line(&Value::Object(obj)),
-        OutputMode::Human => {
-            let _ = writeln!(std::io::stderr(), "{}", failure.error);
-        }
+    write_json_line(&Value::Object(obj));
+    if OUTPUT_ERROR.get().is_some() {
+        let _ = writeln!(std::io::stderr(), "{}", failure.error);
     }
 }
 
@@ -240,11 +245,24 @@ pub fn error_json(err: &OchetosError) -> Value {
     Value::Object(obj)
 }
 
+// The CLI runs one command per process. Tool log callbacks can write on other
+// threads and return (), so retain the first failure until the command can report it.
+static OUTPUT_ERROR: OnceLock<OchetosError> = OnceLock::new();
+
+/// Check for a failed structured output stream without interrupting a flash in progress.
+pub fn check_output() -> ochetos_core::error::Result<()> {
+    OUTPUT_ERROR.get().cloned().map_or(Ok(()), Err)
+}
+
 fn write_json_line(value: &Value) {
-    if let Ok(line) = serde_json::to_string(value) {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
+    if OUTPUT_ERROR.get().is_some() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = writeln!(out, "{value}").and_then(|()| out.flush()) {
+        OUTPUT_ERROR.get_or_init(|| {
+            OchetosError::coded_args(ErrorCode::Io, "cli.outputFailed", &[&err.to_string()])
+        });
     }
 }
 

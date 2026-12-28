@@ -80,6 +80,7 @@
   "cli.noTarget": "尚未选择固件目标，请传入 --target <name>。",
   "cli.opErase": "擦除 Flash",
   "cli.opFlash": "烧录固件",
+  "cli.outputFailed": "无法写入命令输出。{0}",
   "cli.serialUntilTimeout": "等待串口匹配内容超时。",
   "cli.skillInstalled": "已将 Ochetos Agent Skill 链接至 {0} → {1}。",
   "cli.skillNotInstalled": "未在 {0} 移除指向当前安装的链接。",

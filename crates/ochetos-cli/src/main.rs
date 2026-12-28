@@ -182,6 +182,10 @@ fn main() -> ExitCode {
     match result {
         Ok((cmd_name, data)) => {
             emit_success(mode, cmd_name, &data);
+            if let Err(err) = output::check_output() {
+                emit_failure(OutputMode::Human, &CommandFailure::from_error(err));
+                return ExitCode::FAILURE;
+            }
             ExitCode::SUCCESS
         }
         Err(failure) => {

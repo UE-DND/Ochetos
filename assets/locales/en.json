@@ -80,6 +80,7 @@
   "cli.noTarget": "No firmware target selected. Pass --target <name>.",
   "cli.opErase": "erasing Flash",
   "cli.opFlash": "flashing firmware",
+  "cli.outputFailed": "Couldn’t write command output. {0}",
   "cli.serialUntilTimeout": "Timed out waiting for serial pattern before duration expired.",
   "cli.skillInstalled": "Linked Ochetos Agent Skill at {0} → {1}.",
   "cli.skillNotInstalled": "No link to this installation was removed at {0}.",

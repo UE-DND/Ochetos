@@ -539,3 +539,33 @@ fn invalid_unicode_text_argument_preserves_json_errors() {
         "invalid_args"
     );
 }
+
+#[test]
+fn a_closed_output_pipe_cannot_report_success_or_mask_an_argument_error() {
+    for flag in ["--json", "--jsonl"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = ochetos_bin()
+            .args([flag, "--lang", "zh-Hans", "--version"])
+            .stdout(writer.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("无法写入命令输出")
+        );
+        let result = ochetos_bin()
+            .args([flag, "--unknown-flag"])
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("--unknown-flag")
+        );
+    }
+}

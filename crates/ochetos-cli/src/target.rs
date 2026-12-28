@@ -1,7 +1,7 @@
 use crate::args::{ConfirmArgs, TargetArgs};
 use crate::output::{
-    CommandFailure, OutputMode, chip_json, connection_json, connection_probe_sn, dfu_json,
-    emit_event, probe_json,
+    CommandFailure, OutputMode, check_output, chip_json, connection_json, connection_probe_sn,
+    dfu_json, emit_event, probe_json,
 };
 use crate::serial::select_serial_from_list;
 use ochetos_core::cli_support::read_line_cancellable;
@@ -192,6 +192,8 @@ pub fn identify_and_confirm(
         }),
     );
 
+    cancel.check()?;
+    check_output()?;
     let can_prompt = mode == OutputMode::Human
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal();
@@ -222,8 +224,12 @@ pub fn identify_and_confirm(
                 "cli.confirmPrompt",
                 &[op_label, chip.title(), &chip.details()],
             );
-            let _ = write!(std::io::stderr(), "{prompt}");
-            let _ = std::io::stderr().flush();
+            {
+                let mut stderr = std::io::stderr().lock();
+                write!(stderr, "{prompt}")
+                    .and_then(|()| stderr.flush())
+                    .map_err(OchetosError::from)?;
+            }
             let Some(answer) = read_line_cancellable(cancel)? else {
                 return Err(CommandFailure::from_error(OchetosError::Cancelled));
             };
