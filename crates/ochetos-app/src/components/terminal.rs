@@ -103,6 +103,7 @@ enum TerminalEvent {
 struct TerminalScrollState {
     bounds: Bounds<Pixels>,
     line_height: f32,
+    scroll_remainder: f32,
     term: Option<Arc<FairMutex<Term<TerminalListener>>>>,
 }
 
@@ -113,7 +114,18 @@ struct TerminalScrollHandle {
 
 impl TerminalScrollHandle {
     fn set_term(&self, term: Option<Arc<FairMutex<Term<TerminalListener>>>>) {
-        self.state.borrow_mut().term = term;
+        let mut state = self.state.borrow_mut();
+        state.term = term;
+        state.scroll_remainder = 0.;
+    }
+
+    fn scroll_lines(&self, delta: gpui_kit::ScrollDelta) -> i32 {
+        let mut state = self.state.borrow_mut();
+        let height = state.line_height.max(1.);
+        let lines = f32::from(delta.pixel_delta(px(height)).y) / height;
+        let total = state.scroll_remainder + lines;
+        state.scroll_remainder = total.fract();
+        total.trunc() as i32
     }
 
     fn set_line_height(&self, line_height: f32) {
@@ -1135,8 +1147,7 @@ impl Render for ProjectTerminalView {
                 }
             })
             .on_scroll(move |ev, _, cx| {
-                let delta_lines =
-                    (f32::from(ev.delta.pixel_delta(px(14.)).y) / 14.0).round() as i32;
+                let delta_lines = this_scroll.read(cx).scroll_handle.scroll_lines(ev.delta);
                 if delta_lines != 0 {
                     this_scroll.update(cx, |term_view, cx| {
                         if let Some(ref pty) = term_view.pty {
@@ -1289,6 +1300,22 @@ mod tests {
         let rows = extract_grid_rows(&term);
         assert_eq!(rows[2].trim_end(), "e\u{301} !");
         assert!(!rows.concat().contains('X'));
+    }
+
+    #[test]
+    fn trackpad_motion_accumulates_using_the_current_line_height() {
+        let handle = TerminalScrollHandle::default();
+        handle.set_line_height(24.);
+        let delta = gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-6.)));
+        assert_eq!(
+            [(); 5].map(|()| handle.scroll_lines(delta)),
+            [0, 0, 0, -1, 0]
+        );
+        handle.set_term(None);
+        assert_eq!(
+            handle.scroll_lines(gpui_kit::ScrollDelta::Lines(point(0., 2.))),
+            2
+        );
     }
 
     #[test]
