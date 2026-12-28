@@ -223,17 +223,28 @@ impl ConsoleSearchResults {
 
     /// Resolves the active match, retaining `selection` if still present or falling back to first.
     #[must_use]
-    pub fn current_match<'a>(
-        &'a self,
-        selection: Option<&'a ConsoleSearchMatch>,
-    ) -> Option<&'a ConsoleSearchMatch> {
-        resolve_current_match(&self.matches, selection)
+    pub fn current_match(
+        &self,
+        selection: Option<&ConsoleSearchMatch>,
+    ) -> Option<&ConsoleSearchMatch> {
+        self.matches.get(self.index_of(selection).checked_sub(1)?)
     }
 
     /// The current match's 1-based position, or zero when there are no matches.
     #[must_use]
     pub fn index_of(&self, selection: Option<&ConsoleSearchMatch>) -> usize {
-        resolve_match_index(&self.matches, selection)
+        // Matches follow display order. Timestamp hits precede text on each row.
+        let key = |m: &ConsoleSearchMatch| {
+            (
+                m.line_id,
+                m.field == MatchField::Text,
+                m.range.start,
+                m.range.end,
+            )
+        };
+        selection
+            .and_then(|m| self.matches.binary_search_by_key(&key(m), key).ok())
+            .map_or_else(|| usize::from(!self.matches.is_empty()), |idx| idx + 1)
     }
 
     /// Advances forward or backward through matches with cyclic wrap-around.
@@ -243,7 +254,7 @@ impl ConsoleSearchResults {
         selection: Option<&ConsoleSearchMatch>,
         backwards: bool,
     ) -> Option<ConsoleSearchMatch> {
-        step_match_in(&self.matches, selection, backwards)
+        step_match_in(&self.matches, self.index_of(selection), backwards)
     }
 }
 
@@ -313,17 +324,17 @@ impl TextSearchResults {
 
     /// Resolves the active match, retaining `selection` if still present or falling back to first.
     #[must_use]
-    pub fn current_match<'a>(
-        &'a self,
-        selection: Option<&'a TextSearchMatch>,
-    ) -> Option<&'a TextSearchMatch> {
-        resolve_current_match(&self.matches, selection)
+    pub fn current_match(&self, selection: Option<&TextSearchMatch>) -> Option<&TextSearchMatch> {
+        self.matches.get(self.index_of(selection).checked_sub(1)?)
     }
 
     /// The current match's 1-based position, or zero when there are no matches.
     #[must_use]
     pub fn index_of(&self, selection: Option<&TextSearchMatch>) -> usize {
-        resolve_match_index(&self.matches, selection)
+        let key = |m: &TextSearchMatch| (m.row, m.range.start, m.range.end);
+        selection
+            .and_then(|m| self.matches.binary_search_by_key(&key(m), key).ok())
+            .map_or_else(|| usize::from(!self.matches.is_empty()), |idx| idx + 1)
     }
 
     /// Advances forward or backward through matches with cyclic wrap-around.
@@ -333,37 +344,12 @@ impl TextSearchResults {
         selection: Option<&TextSearchMatch>,
         backwards: bool,
     ) -> Option<TextSearchMatch> {
-        step_match_in(&self.matches, selection, backwards)
+        step_match_in(&self.matches, self.index_of(selection), backwards)
     }
 }
 
-fn resolve_current_match<'a, T: PartialEq>(
-    matches: &'a [T],
-    selection: Option<&'a T>,
-) -> Option<&'a T> {
-    if let Some(sel) = selection
-        && matches.contains(sel)
-    {
-        return Some(sel);
-    }
-    matches.first()
-}
-
-fn resolve_match_index<T: PartialEq>(matches: &[T], selection: Option<&T>) -> usize {
-    selection
-        .and_then(|sel| matches.iter().position(|m| m == sel))
-        .map_or_else(|| usize::from(!matches.is_empty()), |idx| idx + 1)
-}
-
-fn step_match_in<T: Clone + PartialEq>(
-    matches: &[T],
-    selection: Option<&T>,
-    backwards: bool,
-) -> Option<T> {
-    if matches.is_empty() {
-        return None;
-    }
-    let current_zero_based = resolve_match_index(matches, selection).saturating_sub(1);
+fn step_match_in<T: Clone>(matches: &[T], position: usize, backwards: bool) -> Option<T> {
+    let current_zero_based = position.checked_sub(1)?;
     let len = matches.len();
     let next = if backwards {
         (current_zero_based + len - 1) % len
@@ -422,12 +408,13 @@ impl SearchHistory {
             return;
         }
         cursor.draft = None;
+        let editing_latest = cursor.selection == self.entries.len().checked_sub(1);
         if let Some(last) = self.entries.back_mut() {
             if *last == query {
                 cursor.selection = Some(self.entries.len() - 1);
                 return;
             }
-            if query.starts_with(last.as_str()) {
+            if editing_latest && query.starts_with(last.as_str()) {
                 *last = query;
                 cursor.selection = Some(self.entries.len() - 1);
                 return;
@@ -446,6 +433,14 @@ impl SearchHistory {
         cursor: &mut SearchHistoryCursor,
         current_query: &str,
     ) -> Option<&str> {
+        if cursor.selection.is_none()
+            && self
+                .entries
+                .back()
+                .is_some_and(|entry| entry == current_query)
+        {
+            cursor.selection = self.entries.len().checked_sub(1);
+        }
         let matches_selected = cursor
             .selection
             .and_then(|idx| self.entries.get(idx))
@@ -471,8 +466,9 @@ impl SearchHistory {
             cursor.selection = Some(next_idx);
             return Some(next_entry.clone());
         }
+        let draft = cursor.take_draft()?;
         cursor.selection = None;
-        cursor.take_draft()
+        Some(draft)
     }
 
     /// Number of stored history entries.
@@ -807,6 +803,33 @@ mod tests {
         history.add(&mut cursor, "error".into());
         history.add(&mut cursor, "fatal error".into());
         assert_eq!(history.previous(&mut cursor, "fatal error"), Some("error"));
+    }
+
+    #[test]
+    fn new_search_preserves_a_committed_prefix_and_arrows_skip_the_visible_query() {
+        let mut history = SearchHistory::new(3);
+        let mut cursor = SearchHistoryCursor::default();
+        history.add(&mut cursor, "uart".into());
+        cursor.reset();
+        history.add(&mut cursor, "uart0".into());
+        cursor.reset();
+        assert_eq!(history.previous(&mut cursor, "uart0"), Some("uart"));
+        assert_eq!(history.next(&mut cursor).as_deref(), Some("uart0"));
+        assert_eq!(history.next(&mut cursor), None);
+        assert_eq!(history.previous(&mut cursor, "uart0"), Some("uart"));
+    }
+
+    #[test]
+    fn navigation_orders_timestamp_before_text_and_rejects_stale_ranges() {
+        let mut buffer = ConsoleBuffer::new(crate::ConsoleMode::Serial);
+        buffer.append_entry("11", LineKind::Normal, Some("11"), true);
+        let results = ConsoleSearchResults::new(&buffer.lines(), "1", true);
+        for (idx, hit) in results.matches.iter().enumerate() {
+            assert_eq!(results.index_of(Some(hit)), idx + 1);
+        }
+        let mut stale = results.matches[3].clone();
+        stale.range.end += 1;
+        assert_eq!(results.current_match(Some(&stale)), results.matches.first());
     }
 
     #[test]

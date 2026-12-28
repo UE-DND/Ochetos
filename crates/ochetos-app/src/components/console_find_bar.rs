@@ -43,7 +43,7 @@ pub struct ConsoleFindBar {
     ws: Entity<Workspace>,
     return_focus: FocusHandle,
     history_cursor: SearchHistoryCursor,
-    _sub: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 fn update_console_tab(
@@ -150,13 +150,23 @@ impl ConsoleFindBar {
             }
             _ => {}
         });
+        let mut language = l10n::language();
+        let locale = cx.observe_in(&ws, window, move |this, _, window, cx| {
+            let next = l10n::language();
+            if language != next {
+                language = next;
+                this.input.update(cx, |field, cx| {
+                    field.set_placeholder(l10n::tr("action.searchActiveConsole"), window, cx);
+                });
+            }
+        });
         Self {
             input,
             target,
             ws,
             return_focus,
             history_cursor: SearchHistoryCursor::default(),
-            _sub: sub,
+            _subscriptions: [sub, locale],
         }
     }
 
@@ -188,7 +198,7 @@ impl ConsoleFindBar {
     }
 
     fn record_history(&mut self, query: String, cx: &mut App) {
-        if query.is_empty() {
+        if query.is_empty() || self.snapshot(cx).error.is_some() {
             return;
         }
         self.ws.update(cx, |w, _| {

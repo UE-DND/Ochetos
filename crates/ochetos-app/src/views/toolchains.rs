@@ -65,18 +65,23 @@ impl ToolchainsView {
     pub(super) fn bind_actions(root: Div, view: &Entity<Self>, ws: &Entity<Workspace>) -> Div {
         use crate::workspace::commands;
         let find = view.clone();
-        let next = ws.clone();
-        let prev = ws.clone();
+        let next = view.clone();
+        let prev = view.clone();
         let clear = ws.clone();
-        let step = |ws: &Entity<Workspace>, forward: bool, cx: &mut App| {
-            ws.update(cx, |w, cx| {
-                if w.tool_log.find_open || !w.tool_log.search_results.query.is_empty() {
+        let step = |view: &Entity<Self>, forward: bool, cx: &mut App| {
+            view.update(cx, |this, cx| {
+                if this.ws.read(cx).tool_log.search_results.query.is_empty() {
+                    return;
+                }
+                this.log_open = true;
+                this.ws.update(cx, |w, cx| {
                     if !w.tool_log.find_open {
                         w.tool_log.open_find(false);
                     }
                     w.tool_log.step_match(forward);
                     cx.notify();
-                }
+                });
+                cx.notify();
             });
         };
         root.on_action(move |_: &commands::FindInConsole, window, cx| {
@@ -213,6 +218,7 @@ impl ToolchainsView {
                             }),
                         )
                         .small()
+                        .aria_expanded(log_open)
                         .on_click(move |_, _, cx| {
                             this_toggle.update(cx, |v, cx| {
                                 v.log_open = !v.log_open;
