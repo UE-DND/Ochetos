@@ -11,11 +11,10 @@ mod workspace;
 use gpui_kit::component::{ActiveTheme, TitleBar};
 use gpui_kit::{
     AppContext, Bounds, Context, IntoElement, Render, Size, TaskExt, Window, WindowBounds,
-    WindowOptions, div, point, prelude::*, px,
+    WindowOptions, div, prelude::*, px,
 };
 use ochetos_core::l10n;
 use preferences::PreferencesStore;
-use views::title_bar::TITLE_BAR_HEIGHT;
 use views::workspace_view::WorkspaceView;
 
 struct StartupError(String);
@@ -96,8 +95,8 @@ fn main() {
             options.window_min_size = Some(gpui_kit::size(px(880.), px(560.)));
             if let Some(tb) = options.titlebar.as_mut() {
                 tb.title = Some("Ochetos".into());
-                let inset = ((TITLE_BAR_HEIGHT - 14.) / 2.).max(0.);
-                tb.traffic_light_position = Some(point(px(inset.min(20.)), px(inset)));
+                // Let AppKit position the buttons even when window sharing changes the title bar.
+                tb.traffic_light_position = None;
             }
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| WorkspaceView::new(store, window, cx))

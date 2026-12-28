@@ -11,8 +11,10 @@ use gpui_kit::{
 };
 use ochetos_core::l10n;
 
-/// Height shared with the native macOS traffic-light inset and `gpui-component`'s `TitleBar`.
-pub const TITLE_BAR_HEIGHT: f32 = 34.;
+#[cfg(target_os = "macos")]
+const TITLE_BAR_HEIGHT: f32 = 32.;
+#[cfg(target_os = "windows")]
+const TITLE_BAR_HEIGHT: f32 = 34.;
 
 pub fn render(
     sidebar_visible: bool,
