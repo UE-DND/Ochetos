@@ -409,7 +409,7 @@ pub fn download_and_verify_artifact(
         .build()
         .map_err(|_| UpdateFailure::Check)?;
     let (abort, cancelled) = tokio::sync::oneshot::channel();
-    cancel.register_hook(move || {
+    let _cancel_hook = cancel.register_hook(move || {
         let _ = abort.send(());
     });
     let dest = std::env::temp_dir().join(format!(

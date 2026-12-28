@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,8 @@ pub fn noop_log() -> ToolLog {
 #[derive(Default)]
 struct CancelInner {
     cancelled: AtomicBool,
-    hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    next_hook: AtomicUsize,
+    hooks: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>,
 }
 
 /// Thread-safe cooperative cancellation token propagated across workflows and subprocesses.
@@ -67,13 +68,16 @@ impl CancelToken {
                 .unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        for hook in hooks {
+        for hook in hooks.into_values() {
             hook();
         }
     }
 
-    /// Run a one-shot abort hook immediately if cancellation has already happened.
-    pub(crate) fn register_hook(&self, hook: impl FnOnce() + Send + 'static) {
+    /// Registers an abort hook until the returned guard is dropped. Already
+    /// cancelled tokens run the hook immediately, outside the registry lock.
+    #[must_use]
+    pub(crate) fn register_hook(&self, hook: impl FnOnce() + Send + 'static) -> impl Drop + '_ {
+        let id = self.inner.next_hook.fetch_add(1, Ordering::Relaxed);
         let mut guard = self
             .inner
             .hooks
@@ -83,8 +87,18 @@ impl CancelToken {
             drop(guard);
             hook();
         } else {
-            guard.push(Box::new(hook));
+            guard.insert(id, Box::new(hook));
+            drop(guard);
         }
+        std::mem::DropGuard::new(id, |id| {
+            let removed = self
+                .inner
+                .hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+            drop(removed);
+        })
     }
 }
 
@@ -187,10 +201,10 @@ impl CommandRunner {
         };
         let exit_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
-        {
+        let _cancel_hook = {
             let guard = guard.clone();
-            cancel.register_hook(move || guard.terminate_tree());
-        }
+            cancel.register_hook(move || guard.terminate_tree())
+        };
 
         let timed_out = Arc::new(AtomicBool::new(false));
         if let Some(limit) = timeout {
@@ -460,6 +474,21 @@ impl ProcessGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_operations_release_resources_before_the_token_is_cancelled() {
+        let token = CancelToken::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = token.register_hook(move || {
+            let _ = tx.send(());
+        });
+        drop(guard);
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        token.cancel();
+    }
 
     #[test]
     fn pipe_preserves_split_unicode_and_a_character_aligned_capture_tail() {
