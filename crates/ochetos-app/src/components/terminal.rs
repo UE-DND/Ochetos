@@ -26,7 +26,9 @@ use gpui_kit::{
     Size, StyledText, Window, canvas, combine_highlights, div, point, prelude::*, px, size,
 };
 use ochetos_core::l10n;
-use ochetos_workbench::search::{SearchOptions, TextSearchMatch, TextSearchResults};
+use ochetos_workbench::search::{
+    CompiledSearchQuery, SearchOptions, TextSearchMatch, TextSearchResults,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -182,8 +184,7 @@ pub struct ProjectTerminalView {
     pty: Option<ActivePty>,
     find_bar: Entity<ConsoleFindBar>,
     search_open: bool,
-    search_query: String,
-    search_options: SearchOptions,
+    matcher: Option<CompiledSearchQuery>,
     search_results: TextSearchResults,
     selected_match: Option<TextSearchMatch>,
     error_message: Option<String>,
@@ -218,8 +219,7 @@ impl ProjectTerminalView {
             pty: None,
             find_bar,
             search_open: false,
-            search_query: String::new(),
-            search_options: SearchOptions::default(),
+            matcher: None,
             search_results: TextSearchResults::default(),
             selected_match: None,
             error_message: None,
@@ -233,13 +233,13 @@ impl ProjectTerminalView {
     }
 
     pub fn search_query(&self) -> &str {
-        &self.search_query
+        &self.search_results.query
     }
 
     pub fn search_snapshot(&self) -> FindSnapshot {
         FindSnapshot {
-            query: self.search_query.clone(),
-            options: self.search_options,
+            query: self.search_results.query.clone(),
+            options: self.search_results.options,
             error: self.search_results.error.clone(),
             total: self.search_results.matches.len(),
             active_idx: self.search_results.index_of(self.selected_match.as_ref()),
@@ -247,19 +247,21 @@ impl ProjectTerminalView {
     }
 
     pub fn set_search_query(&mut self, query: String, cx: &mut Context<'_, Self>) {
-        if self.search_query == query {
+        if self.search_results.query == query {
             return;
         }
-        self.search_query = query;
+        self.search_results.query = query;
+        self.matcher = self.search_results.compile();
         self.refresh_search(true);
         cx.notify();
     }
 
     pub fn set_search_options(&mut self, options: SearchOptions, cx: &mut Context<'_, Self>) {
-        if self.search_options == options {
+        if self.search_results.options == options {
             return;
         }
-        self.search_options = options;
+        self.search_results.options = options;
+        self.matcher = self.search_results.compile();
         self.refresh_search(true);
         cx.notify();
     }
@@ -278,15 +280,17 @@ impl ProjectTerminalView {
     }
 
     fn refresh_search(&mut self, scroll_into_view: bool) {
-        let Some(pty) = self.pty.as_ref().filter(|_| !self.search_query.is_empty()) else {
-            self.search_results = TextSearchResults::default();
+        let (Some(pty), Some(compiled)) = (&self.pty, &self.matcher) else {
+            self.search_results.matches.clear();
             self.selected_match = None;
             return;
         };
         let rows = extract_grid_rows(&pty.term.lock());
-        let next = TextSearchResults::new(&rows, &self.search_query, self.search_options);
-        self.selected_match = next.current_match(self.selected_match.as_ref()).cloned();
-        self.search_results = next;
+        self.search_results.refresh_rows(&rows, compiled);
+        self.selected_match = self
+            .search_results
+            .current_match(self.selected_match.as_ref())
+            .cloned();
         if scroll_into_view {
             self.scroll_to_selected_match();
         }
@@ -402,6 +406,8 @@ impl ProjectTerminalView {
         });
         self.handle = None;
         self.pty = None;
+        self.search_results.matches.clear();
+        self.selected_match = None;
         self.scroll_handle.set_term(None);
         self.error_message = None;
         let (dir, cube) = match self.resolve_shell_target(cx) {
@@ -530,7 +536,7 @@ impl ProjectTerminalView {
                         pty.exited = Some(code);
                         view.handle = None;
                     }
-                    if view.search_open && !view.search_query.is_empty() {
+                    if view.search_open && view.matcher.is_some() {
                         view.refresh_search(false);
                     }
                     cx.notify();
@@ -1163,6 +1169,9 @@ impl Render for ProjectTerminalView {
                                         font_size,
                                     );
                                     if previous != view.pty.as_ref().map(|p| (p.cols, p.rows)) {
+                                        if view.search_open {
+                                            view.refresh_search(false);
+                                        }
                                         cx.notify();
                                     }
                                 });

@@ -64,7 +64,12 @@ impl CompiledSearchQuery {
             QueryMatcher::Regex(compiled)
         } else {
             QueryMatcher::Literal {
-                query: query.to_string(),
+                // Match the same per-character mapping used for non-ASCII rows.
+                query: if options.case_sensitive {
+                    query.to_string()
+                } else {
+                    query.chars().flat_map(char::to_lowercase).collect()
+                },
                 case_sensitive: options.case_sensitive,
             }
         };
@@ -269,37 +274,40 @@ impl TextSearchResults {
     /// Computes all matches across `rows` using `options`.
     #[must_use]
     pub fn new(rows: &[String], query: &str, options: SearchOptions) -> Self {
-        let compiled = match CompiledSearchQuery::compile(query, options) {
-            Ok(Some(compiled)) => compiled,
-            Ok(None) => {
-                return Self {
-                    query: query.to_string(),
-                    options,
-                    error: None,
-                    matches: Vec::new(),
-                };
-            }
-            Err(err) => {
-                return Self {
-                    query: query.to_string(),
-                    options,
-                    error: Some(err),
-                    matches: Vec::new(),
-                };
-            }
-        };
-
-        let mut matches = Vec::new();
-        for (row, line) in rows.iter().enumerate() {
-            for range in compiled.find_ranges(line) {
-                matches.push(TextSearchMatch { row, range });
-            }
-        }
-        Self {
+        let mut results = Self {
             query: query.to_string(),
             options,
-            error: None,
-            matches,
+            ..Self::default()
+        };
+        if let Some(compiled) = results.compile() {
+            results.refresh_rows(rows, &compiled);
+        }
+        results
+    }
+
+    /// Resets stale matches and compiles the current query for repeated grid refreshes.
+    pub fn compile(&mut self) -> Option<CompiledSearchQuery> {
+        self.matches.clear();
+        self.error = None;
+        match CompiledSearchQuery::compile(&self.query, self.options) {
+            Ok(matcher) => matcher,
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Replaces matches after terminal output or reflow without recompiling the query.
+    pub fn refresh_rows(&mut self, rows: &[String], compiled: &CompiledSearchQuery) {
+        self.matches.clear();
+        for (row, line) in rows.iter().enumerate() {
+            self.matches.extend(
+                compiled
+                    .find_ranges(line)
+                    .into_iter()
+                    .map(|range| TextSearchMatch { row, range }),
+            );
         }
     }
 
@@ -483,7 +491,8 @@ impl SearchHistory {
 /// Finds non-overlapping case-insensitive literal byte ranges in `text`.
 #[must_use]
 pub fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    find_literal_ranges(text, query, false, false)
+    let lowered: String = query.chars().flat_map(char::to_lowercase).collect();
+    find_literal_ranges(text, &lowered, false, false)
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -576,13 +585,11 @@ fn find_literal_ranges(
             byte_bounds.resize(lowered.len(), (orig_start, orig_end));
         }
     }
-    // Use the same per-character mapping on both sides (not contextual final sigma).
-    let lowered_query: String = query.chars().flat_map(char::to_lowercase).collect();
     let mut ranges = Vec::new();
     let mut search_from = 0;
-    while let Some(rel) = lowered[search_from..].find(&lowered_query) {
+    while let Some(rel) = lowered[search_from..].find(query) {
         let start = search_from + rel;
-        let end = start + lowered_query.len();
+        let end = start + query.len();
         if let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
             (byte_bounds.get(start), byte_bounds.get(end - 1))
             && text.is_char_boundary(orig_start)
@@ -808,6 +815,26 @@ mod tests {
         let hits = find_case_insensitive_ranges(text, "ΟΣ");
         assert_eq!(hits.len(), 1);
         assert_eq!(&text[hits[0].clone()], "ΟΣ");
+    }
+
+    #[test]
+    fn terminal_search_replaces_stale_hits_after_reflow_and_invalid_regex() {
+        let mut results =
+            TextSearchResults::new(&["ok 中文".into()], "OK", SearchOptions::default());
+        let compiled = results.compile().unwrap();
+        results.refresh_rows(&["中文".into(), " ok".into()], &compiled);
+        assert_eq!(
+            results.matches,
+            [TextSearchMatch {
+                row: 1,
+                range: 1..3
+            }]
+        );
+        results.options.regex = true;
+        results.query = "(".into();
+        assert!(results.compile().is_none());
+        assert_eq!(results.index_of(None), 0);
+        assert!(results.error.as_deref().unwrap().contains("unclosed group"));
     }
 
     #[test]
