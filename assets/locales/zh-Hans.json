@@ -199,6 +199,7 @@
   "core.image.invalidHexEncoding": "Intel HEX 编码无效。",
   "core.image.invalidHexRecord": "Intel HEX 第 {0} 条记录无效。",
   "core.image.invalidSegments": "固件包含空加载段、重叠地址或 32 位地址溢出。",
+  "core.image.loadTooLarge": "请选择加载数据总量不超过 64 MiB 的固件。",
   "core.image.missingBinaryAddress": "请为 BIN 文件填写有效的 32 位烧录起始地址。",
   "core.image.missingHexEOF": "Intel HEX 缺少结束记录。",
   "core.image.noWritableData": "固件没有可写入的数据。",

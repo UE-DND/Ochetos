@@ -1,6 +1,7 @@
 use crate::arm_elf32;
 use crate::error::{ErrorCode, OchetosError, Result};
 use crate::firmware::FirmwareSection;
+use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 
@@ -52,17 +53,22 @@ impl FirmwareImage {
 
     /// Loads and parses a firmware file (`.elf`, `.axf`, `.out`, `.hex`, or `.bin`).
     pub fn from_file(path: &Path, binary_address: Option<u64>) -> Result<Self> {
-        let canonical = std::fs::canonicalize(path)
-            .map_err(|_| OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile"))?;
-        let meta = std::fs::metadata(&canonical)
-            .map_err(|_| OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile"))?;
+        let invalid = || OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile");
+        let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => invalid(),
+            _ => err.into(),
+        })?;
         if !meta.is_file() || !(1..=MAX_FIRMWARE_FILE_BYTES).contains(&meta.len()) {
-            return Err(OchetosError::coded(
-                ErrorCode::InvalidConfig,
-                "core.image.invalidFile",
-            ));
+            return Err(invalid());
         }
-        let data = std::fs::read(&canonical)?;
+        // A concurrent rebuild can change the file between metadata and EOF.
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        std::fs::File::open(path)?
+            .take(meta.len() + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 != meta.len() {
+            return Err(invalid());
+        }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -83,6 +89,15 @@ impl FirmwareImage {
         let (mut raw_segments, sections, executable_ranges) = match fmt.as_str() {
             "elf" | "axf" | "out" => {
                 let loads = arm_elf32::load_segments(data)?;
+                // Multiple headers may reference the same input bytes. Check the total
+                // before copying, even for disjoint physical destinations.
+                let total: usize = loads.iter().map(|s| s.file_bytes.len()).sum();
+                if total as u64 > MAX_FIRMWARE_FILE_BYTES {
+                    return Err(OchetosError::coded(
+                        ErrorCode::InvalidConfig,
+                        "core.image.loadTooLarge",
+                    ));
+                }
                 let segs: Vec<Segment> = loads
                     .iter()
                     .map(|seg| Segment {
@@ -131,7 +146,7 @@ impl FirmwareImage {
             ));
         }
 
-        raw_segments.sort_by_key(|s| s.address);
+        raw_segments.sort_unstable_by_key(|s| s.address);
         let mut prev_end = 0u64;
         for seg in &raw_segments {
             if seg.bytes.is_empty() || seg.address < prev_end || seg.range().end > ADDRESS_LIMIT {
@@ -175,14 +190,12 @@ impl FirmwareImage {
     #[must_use]
     pub fn application_start_address(&self) -> Option<u64> {
         let address = if let Some(ref sections) = self.sections {
-            let vectors: Vec<&FirmwareSection> = sections
-                .iter()
-                .filter(|s| s.name == ".isr_vector" && s.bytes >= 8)
-                .collect();
-            if vectors.len() != 1 {
+            let mut vectors = sections.iter().filter(|s| s.name == ".isr_vector");
+            let vector = vectors.next()?;
+            if vector.bytes < 8 || vectors.next().is_some() {
                 return None;
             }
-            vectors[0].address
+            vector.address
         } else {
             Self::STANDARD_FLASH_START
         };
@@ -190,20 +203,22 @@ impl FirmwareImage {
             return None;
         }
 
-        let mut vector = Vec::with_capacity(8);
+        let mut vector = [0u8; 8];
+        let mut filled = 0;
         let mut next_address = address;
         for seg in &self.segments {
             if seg.range().contains(&next_address) {
                 let offset = (next_address - seg.address) as usize;
-                let take = (8 - vector.len()).min(seg.bytes.len() - offset);
-                vector.extend_from_slice(&seg.bytes[offset..offset + take]);
+                let take = (vector.len() - filled).min(seg.bytes.len() - offset);
+                vector[filled..filled + take].copy_from_slice(&seg.bytes[offset..offset + take]);
+                filled += take;
                 next_address += take as u64;
-                if vector.len() == 8 {
+                if filled == vector.len() {
                     break;
                 }
             }
         }
-        if vector.len() != 8 {
+        if filled != vector.len() {
             return None;
         }
         let stack = arm_elf32::word32(&vector, 0);
@@ -212,15 +227,14 @@ impl FirmwareImage {
         let valid_stack = stack.is_multiple_of(4)
             && ((0x1000_0004..=0x1008_0000).contains(&stack)
                 || (0x2000_0004..0x4000_0000).contains(&stack));
-        let exec = self
-            .executable_ranges
-            .clone()
-            .unwrap_or_else(|| self.ranges());
+        let contains_code =
+            |range: &Range<u64>| range.contains(&code) && range.contains(&(code + 1));
         let valid_reset = (reset & 1) == 1
             && code >= address + 8
-            && exec
-                .iter()
-                .any(|r| r.contains(&code) && r.contains(&(code + 1)));
+            && self.executable_ranges.as_ref().map_or_else(
+                || self.ranges().iter().any(contains_code),
+                |ranges| ranges.iter().any(contains_code),
+            );
         (valid_stack && valid_reset).then_some(address)
     }
 
@@ -325,17 +339,22 @@ impl FirmwareImage {
 
     fn hex_segments(data: &[u8]) -> Result<Vec<Segment>> {
         let Ok(contents) = std::str::from_utf8(data) else {
-            return Err(OchetosError::tr("core.image.invalidHexEncoding"));
+            return Err(OchetosError::coded(
+                ErrorCode::InvalidConfig,
+                "core.image.invalidHexEncoding",
+            ));
         };
         let mut base = 0u64;
         let mut ended = false;
-        let mut segments = Vec::new();
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut record = [0u8; 260];
         for (index, line) in contents.lines().enumerate() {
             if line.is_empty() {
                 continue;
             }
             let invalid = || {
-                OchetosError::tr_args(
+                OchetosError::coded_args(
+                    ErrorCode::InvalidConfig,
                     "core.image.invalidHexRecord",
                     &[(index + 1).to_string().as_str()],
                 )
@@ -348,12 +367,12 @@ impl FirmwareImage {
             {
                 return Err(invalid());
             }
-            let mut bytes = Vec::with_capacity((text.len() - 1) / 2);
-            for pair in text[1..].as_chunks::<2>().0 {
+            let bytes = &mut record[..(text.len() - 1) / 2];
+            for (byte, pair) in bytes.iter_mut().zip(text[1..].as_chunks::<2>().0) {
                 let (Some(hi), Some(lo)) = (hex_digit(pair[0]), hex_digit(pair[1])) else {
                     return Err(invalid());
                 };
-                bytes.push((hi << 4) | lo);
+                *byte = (hi << 4) | lo;
             }
             let count = bytes[0] as usize;
             let address = (usize::from(bytes[1]) << 8) | usize::from(bytes[2]);
@@ -367,10 +386,18 @@ impl FirmwareImage {
                         return Err(invalid());
                     }
                     if count > 0 {
-                        segments.push(Segment {
-                            address: base + address as u64,
-                            bytes: bytes[4..4 + count].to_vec(),
-                        });
+                        let address = base + address as u64;
+                        let payload = &bytes[4..4 + count];
+                        if let Some(prev) = segments.last_mut()
+                            && prev.range().end == address
+                        {
+                            prev.bytes.extend_from_slice(payload);
+                        } else {
+                            segments.push(Segment {
+                                address,
+                                bytes: payload.to_vec(),
+                            });
+                        }
                     }
                 }
                 1 => {
@@ -395,7 +422,10 @@ impl FirmwareImage {
             }
         }
         if !ended {
-            return Err(OchetosError::tr("core.image.missingHexEOF"));
+            return Err(OchetosError::coded(
+                ErrorCode::InvalidConfig,
+                "core.image.missingHexEOF",
+            ));
         }
         Ok(segments)
     }
@@ -450,6 +480,94 @@ mod tests {
         let hex_bytes = img.intel_hex();
         let reparsed = FirmwareImage::from_bytes(&hex_bytes, "hex", None).unwrap();
         assert_eq!(reparsed.segments, img.segments);
+    }
+
+    #[test]
+    fn vector_may_span_segments_but_requires_a_unique_section_and_no_gap() {
+        let elf = test_helpers::make_test_elf(0x2000_c000, 0x0800_000d);
+        let mut image = FirmwareImage::from_bytes(&elf, "elf", None).unwrap();
+        let address = FirmwareImage::STANDARD_FLASH_START;
+        let bytes = image.segments[0].bytes.split_off(3);
+        image.segments.push(Segment {
+            address: address + 3,
+            bytes,
+        });
+        let vector = FirmwareSection {
+            index: 1,
+            name: ".isr_vector".into(),
+            address,
+            bytes: 8,
+        };
+        image.sections = Some(vec![vector.clone()]);
+        assert_eq!(image.application_start_address(), Some(address));
+        image.segments[1].address += 1;
+        assert_eq!(image.application_start_address(), None);
+        image.segments[1].address -= 1;
+        image.sections = Some(vec![
+            vector.clone(),
+            FirmwareSection {
+                index: 2,
+                address: address + 128,
+                bytes: 4,
+                ..vector
+            },
+        ]);
+        assert_eq!(image.application_start_address(), None);
+    }
+
+    #[test]
+    fn hex_merges_contiguous_records_across_banks_without_filling_gaps() {
+        let mut hex = Vec::new();
+        for (kind, offset, bytes) in [
+            (4, 0, &[8, 0][..]),
+            (0, 0xfffe, &[1, 2]),
+            (4, 0, &[8, 1]),
+            (0, 0, &[3, 4]),
+            (0, 3, &[5]),
+            (1, 0, &[]),
+        ] {
+            FirmwareImage::append_record(kind, offset, bytes, &mut hex);
+        }
+        let image = FirmwareImage::from_bytes(&hex, "hex", None).unwrap();
+        assert_eq!(image.segments.len(), 2);
+        assert_eq!(
+            image.flat_binary(0xff).unwrap(),
+            (0x0800_fffe, vec![1, 2, 3, 4, 0xff, 5])
+        );
+        assert_eq!(
+            FirmwareImage::from_bytes(&image.intel_hex(), "hex", None).unwrap(),
+            image
+        );
+    }
+
+    #[test]
+    fn oversized_elf_loads_and_truncated_headers_are_invalid_input() {
+        assert_eq!(arm_elf32::sections(&[0; 51]), None);
+        let mut elf = test_helpers::make_test_elf(0x2000_c000, 0x0800_000d);
+        elf.resize(1024 * 1024 + 4096, 0);
+        elf[44..46].copy_from_slice(&65u16.to_le_bytes());
+        for i in 0..65 {
+            let ph = 52 + i * 32;
+            elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+            elf[ph + 4..ph + 8].copy_from_slice(&4096u32.to_le_bytes());
+            elf[ph + 12..ph + 16]
+                .copy_from_slice(&(0x0800_0000 + ((i as u32) << 20)).to_le_bytes());
+            elf[ph + 16..ph + 20].copy_from_slice(&(1u32 << 20).to_le_bytes());
+            elf[ph + 20..ph + 24].copy_from_slice(&(1u32 << 20).to_le_bytes());
+        }
+        for (input, fmt) in [
+            (&elf[..], "elf"),
+            (&elf[..51], "elf"),
+            (b":0100000001FF", "hex"),
+            (b":0100000001FE", "hex"),
+        ] {
+            assert_eq!(
+                FirmwareImage::from_bytes(input, fmt, None)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::InvalidConfig
+            );
+        }
     }
 
     #[test]

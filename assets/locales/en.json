@@ -199,6 +199,7 @@
   "core.image.invalidHexEncoding": "Invalid Intel HEX encoding.",
   "core.image.invalidHexRecord": "Invalid Intel HEX record on line {0}.",
   "core.image.invalidSegments": "Firmware contains empty segments, overlapping addresses, or a 32-bit address overflow.",
+  "core.image.loadTooLarge": "Select firmware with at most 64 MiB of loadable data.",
   "core.image.missingBinaryAddress": "Enter a valid 32-bit start address for the BIN file.",
   "core.image.missingHexEOF": "Intel HEX is missing an end-of-file record.",
   "core.image.noWritableData": "Firmware contains no writable data.",

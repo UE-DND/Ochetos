@@ -1,7 +1,8 @@
-use crate::error::{OchetosError, Result};
+use crate::error::{ErrorCode, OchetosError, Result};
 use crate::firmware::FirmwareSection;
 use std::ops::Range;
 
+/// A file-backed ELF load segment, addressed by its physical destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadSegment {
     pub address: u32,
@@ -13,6 +14,7 @@ fn fits(offset: usize, len: usize, total: usize) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= total)
 }
 
+/// Reads the program headers of a little-endian ARM executable.
 pub fn load_segments(data: &[u8]) -> Result<Vec<LoadSegment>> {
     if data.len() < 52
         || data[..7] != [0x7f, b'E', b'L', b'F', 1, 1, 1]
@@ -21,7 +23,10 @@ pub fn load_segments(data: &[u8]) -> Result<Vec<LoadSegment>> {
         || word32(data, 20) != 1
         || word16(data, 40) != 52
     {
-        return Err(OchetosError::tr("core.image.invalidARMELF"));
+        return Err(OchetosError::coded(
+            ErrorCode::InvalidConfig,
+            "core.image.invalidARMELF",
+        ));
     }
 
     let table = word32(data, 28) as usize;
@@ -32,7 +37,10 @@ pub fn load_segments(data: &[u8]) -> Result<Vec<LoadSegment>> {
         || table < 52
         || !fits(table, count * header_size, data.len())
     {
-        return Err(OchetosError::tr("core.firmware.incompleteProgramHeaders"));
+        return Err(OchetosError::coded(
+            ErrorCode::InvalidConfig,
+            "core.firmware.incompleteProgramHeaders",
+        ));
     }
 
     let mut segments = Vec::new();
@@ -49,7 +57,10 @@ pub fn load_segments(data: &[u8]) -> Result<Vec<LoadSegment>> {
         let offset = word32(data, header + 4) as usize;
         let memsz = word32(data, header + 20) as usize;
         if !fits(offset, length, data.len()) || length > memsz {
-            return Err(OchetosError::tr("core.image.truncatedLoadSegment"));
+            return Err(OchetosError::coded(
+                ErrorCode::InvalidConfig,
+                "core.image.truncatedLoadSegment",
+            ));
         }
         // Physical load address (p_paddr), including Flash initializer for RAM `.data`.
         let address = word32(data, header + 12);
@@ -66,6 +77,9 @@ pub fn load_segments(data: &[u8]) -> Result<Vec<LoadSegment>> {
 /// Extracts allocated ELF sections; returns `None` if section headers are absent or malformed.
 #[must_use]
 pub fn sections(data: &[u8]) -> Option<Vec<FirmwareSection>> {
+    if data.len() < 52 {
+        return None;
+    }
     let offset = word32(data, 32) as usize;
     let stride = word16(data, 46) as usize;
     let count = word16(data, 48) as usize;
@@ -90,6 +104,9 @@ pub fn sections(data: &[u8]) -> Option<Vec<FirmwareSection>> {
     }
 
     let names_end = names_offset + names_size;
+    // A shared string-table suffix can be referenced by every section.
+    // Bound both the scans and the owned copies across all entries.
+    let mut name_budget = data.len();
     let mut out = Vec::new();
     for index in 1..count {
         let header = offset + index * stride;
@@ -105,7 +122,11 @@ pub fn sections(data: &[u8]) -> Option<Vec<FirmwareSection>> {
         if name_idx >= names_end {
             return None;
         }
-        let nul_rel = data[name_idx..names_end].iter().position(|&b| b == 0)?;
+        let nul_rel = data[name_idx..names_end]
+            .iter()
+            .take(name_budget)
+            .position(|&b| b == 0)?;
+        name_budget -= nul_rel + 1;
         if address + (size as u64) > (1u64 << 32) {
             return None;
         }
