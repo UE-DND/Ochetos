@@ -10,6 +10,7 @@ use crate::l10n;
 use crate::project::{FlashMethod, FlashOptions, SwdConnectMode};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
@@ -270,31 +271,62 @@ impl ChipInformation {
         out
     }
 
+    /// Parses programmer output, rejecting conflicting target identifiers or capacities.
     pub fn parse_programmer(output: &str) -> Result<Self> {
-        let mut fields: HashMap<String, String> = HashMap::new();
-        for line in Self::plain_text(output).lines() {
+        let invalid_id = || OchetosError::tr("core.cube.programmerInvalidChipID");
+        let mut id = None;
+        let mut flash_bytes = None;
+        let mut fields = HashMap::new();
+        let plain = Self::plain_text(output);
+        for line in plain.split(['\r', '\n']) {
             let Some((left, right)) = line.split_once(':') else {
                 continue;
             };
-            fields.insert(left.trim().to_ascii_lowercase(), right.trim().to_string());
+            let key = left.trim().to_ascii_lowercase();
+            let value = right.trim();
+            if matches!(value, "" | "--" | "N/A") {
+                continue;
+            }
+            // Different CLI versions use different names and units for the same fields.
+            let conflict = match key.as_str() {
+                "device id" | "chip id" => {
+                    let parsed = value
+                        .split_whitespace()
+                        .next()
+                        .and_then(parse_hex_prefixed)
+                        .and_then(|v| u16::try_from(v).ok())
+                        .filter(|&v| v > 0)
+                        .ok_or_else(invalid_id)?;
+                    id.replace(parsed).is_some_and(|prev| prev != parsed)
+                }
+                "flash size" | "nvm size" => {
+                    let parsed = Self::parse_capacity(value);
+                    flash_bytes
+                        .replace(parsed)
+                        .is_some_and(|prev| prev != parsed)
+                }
+                "bl version"
+                | "bootloader protocol version"
+                | "bootloader version"
+                | "st-link sn"
+                | "device type"
+                | "device name"
+                | "revision id" => fields.insert(key, value).is_some_and(|prev| prev != value),
+                "voltage" => {
+                    fields.insert(key, value);
+                    false
+                }
+                _ => continue,
+            };
+            if conflict {
+                return Err(OchetosError::coded(
+                    ErrorCode::TargetChanged,
+                    "core.cube.targetChanged",
+                ));
+            }
         }
-
-        let raw_id = fields
-            .get("device id")
-            .or_else(|| fields.get("chip id"))
-            .and_then(|s| s.split_whitespace().next())
-            .unwrap_or("");
-        let id = parse_hex_prefixed(raw_id)
-            .and_then(|v| u16::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or_else(|| OchetosError::tr("core.cube.programmerInvalidChipID"))?;
-
-        let value = |key: &str| {
-            fields
-                .get(key)
-                .filter(|v| !matches!(v.as_str(), "" | "--" | "N/A"))
-                .cloned()
-        };
+        let id = id.ok_or_else(invalid_id)?;
+        let value = |key: &str| fields.get(key).map(|s| (*s).to_owned());
 
         if let Some(dev_type) = value("device type")
             && !dev_type.eq_ignore_ascii_case("MCU")
@@ -305,12 +337,6 @@ impl ChipInformation {
             ));
         }
 
-        let flash_bytes = value("flash size")
-            .or_else(|| value("nvm size"))
-            .and_then(|s| Self::parse_capacity(&s));
-        let bootloader = value("bl version")
-            .or_else(|| value("bootloader version"))
-            .or_else(|| value("bootloader protocol version"));
         let probe_serial_number = value("st-link sn").filter(|sn| {
             !sn.is_empty()
                 && sn
@@ -321,21 +347,20 @@ impl ChipInformation {
         Ok(Self {
             id,
             name: value("device name"),
-            flash_bytes,
+            flash_bytes: flash_bytes.flatten(),
             revision: value("revision id"),
-            bootloader,
+            bootloader: value("bl version")
+                .or_else(|| value("bootloader version"))
+                .or_else(|| value("bootloader protocol version")),
             voltage: value("voltage"),
             probe_serial_number,
         })
     }
 
+    /// Converts a capacity to an exact, positive byte count of at most 64 MiB.
     #[must_use]
     pub fn parse_capacity(text: &str) -> Option<usize> {
-        let compact: String = text
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
+        let compact = text.trim().to_ascii_lowercase();
         let num_end = compact
             .bytes()
             .take_while(|b| b.is_ascii_digit() || *b == b'.')
@@ -343,22 +368,37 @@ impl ChipInformation {
         if num_end == 0 {
             return None;
         }
-        let val: f64 = compact[..num_end].parse().ok()?;
-        if !val.is_finite() || val <= 0.0 {
-            return None;
-        }
-        let multiplier = match &compact[num_end..] {
-            "b" | "byte" | "bytes" => 1.0,
-            "kb" | "kib" | "kbyte" | "kbytes" => 1024.0,
-            "mb" | "mib" | "mbyte" | "mbytes" => f64::from(1024 * 1024),
+        let multiplier = match compact[num_end..].trim_start() {
+            "b" | "byte" | "bytes" => 1_u64,
+            "kb" | "kib" | "kbyte" | "kbytes" => 1024,
+            "mb" | "mib" | "mbyte" | "mbytes" => 1024 * 1024,
             _ => return None,
         };
-        let bytes = val * multiplier;
-        if bytes <= f64::from(64 * 1024 * 1024) && bytes.fract() == 0.0 {
-            Some(bytes as usize)
+        // Each unit is a power of two. Consume decimal places exactly, without
+        // rounding a malformed fractional capacity up to a writable byte.
+        let number = &compact[..num_end];
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        let fraction = fraction.trim_end_matches('0');
+        let whole = if whole.is_empty() {
+            0
         } else {
-            None
+            whole.parse::<u64>().ok()?
+        };
+        let mut bytes = whole.checked_mul(multiplier)?;
+        if !fraction.is_empty() {
+            let scale = 10_u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+            let part = fraction
+                .parse::<u128>()
+                .ok()?
+                .checked_mul(u128::from(multiplier))?;
+            if !part.is_multiple_of(scale) {
+                return None;
+            }
+            bytes = bytes.checked_add(u64::try_from(part / scale).ok()?)?;
         }
+        (1..=64 * 1024 * 1024)
+            .contains(&bytes)
+            .then_some(bytes as usize)
     }
 }
 
@@ -402,7 +442,7 @@ impl OptionBytesInfo {
         let mut seen = HashSet::new();
         let mut in_option_bytes = false;
 
-        for raw_line in plain.lines() {
+        for raw_line in plain.split(['\r', '\n']) {
             let line = raw_line.trim();
             if line.to_ascii_uppercase().contains("OPTION BYTES") {
                 in_option_bytes = true;
@@ -1209,16 +1249,21 @@ impl CubeProgrammer {
 
     fn last_error_line(diagnostic: &str) -> Option<String> {
         diagnostic
-            .lines()
+            .split(['\r', '\n'])
             .rev()
-            .find(|line| line.to_ascii_lowercase().contains("error:"))
+            .find(|line| Self::reports_error(line))
             .map(|line| line.trim().to_string())
     }
 
     fn reports_error(output: &str) -> bool {
         output.lines().any(|line| {
             let lower = line.to_ascii_lowercase();
-            lower.contains("error:") || lower.contains("verification failed")
+            lower.contains("error:")
+                || lower.contains("error :")
+                || lower.contains("verification failed")
+                || lower.contains("verification error")
+                || lower.contains("reset failed")
+                || lower.contains("failed to reset")
         })
     }
 
@@ -1232,12 +1277,26 @@ impl CubeProgrammer {
         if Self::reports_error(output) {
             return false;
         }
-        let lower = output.to_ascii_lowercase();
-        lower.contains("software reset is performed")
-            || lower.contains("hard reset is performed")
-            || lower.contains("core reset is performed")
-            || lower.contains("mcu reset")
-            || lower.contains("system reset")
+        output.split(['\r', '\n']).any(|line| {
+            let lower = line.trim().trim_suffix('.').to_ascii_lowercase();
+            let message = lower
+                .rsplit_once(": ")
+                .map_or(lower.as_str(), |(_, msg)| msg.trim());
+            ["mcu", "system", "software", "hard", "core"]
+                .iter()
+                .any(|kind| {
+                    message.strip_prefix(kind).is_some_and(|tail| {
+                        matches!(
+                            tail,
+                            " reset is performed"
+                                | " reset performed"
+                                | " reset successful"
+                                | " reset successfully performed"
+                                | " reset performed successfully"
+                        )
+                    })
+                })
+        })
     }
 }
 
@@ -1250,12 +1309,16 @@ pub struct FlashCapacityRegister {
 
 impl FlashCapacityRegister {
     pub fn definition_at(file: &Path) -> Result<Option<Self>> {
-        let Some(data) = ok_if_found(std::fs::read_to_string(file))? else {
+        const MAX_BYTES: u64 = 8 * 1024 * 1024;
+        let Some(input) = ok_if_found(std::fs::File::open(file))? else {
             return Ok(None);
         };
-        if data.len() > 8 * 1024 * 1024 {
+        let mut data = Vec::new();
+        input.take(MAX_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_BYTES {
             return Ok(None);
         }
+        let data = String::from_utf8(data).map_err(|err| OchetosError::Io(err.to_string()))?;
         let Ok(doc) = roxmltree::Document::parse(&data) else {
             return Ok(None);
         };
@@ -1301,6 +1364,9 @@ impl FlashCapacityRegister {
 
     #[must_use]
     pub const fn bytes_from(self, value: u32) -> Option<usize> {
+        if self.mask == 0 {
+            return None;
+        }
         let masked = value & self.mask;
         let kib = masked >> self.mask.trailing_zeros();
         if masked != self.mask && matches!(kib, 1..=65536) {
@@ -1315,6 +1381,9 @@ fn parse_hex_prefixed(text: &str) -> Option<u32> {
     let rest = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))?;
+    if !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     u32::from_str_radix(rest, 16).ok()
 }
 
@@ -1385,6 +1454,73 @@ mod tests {
         let ob1 = OptionBytesInfo::parse("OPTION BYTES\nRDP : 0xBB (Read Out Protection)\n");
         assert_eq!(ob1.rdp_level, RdpLevel::Level1);
         assert!(ob1.is_read_protected());
+    }
+
+    #[test]
+    fn programmer_rejects_mixed_targets_and_preserves_cr_delimited_fields() {
+        let log = "Device ID: 0x410\rFlash size: 0.125 MiB\rDevice type: MCU";
+        assert_eq!(
+            ChipInformation::parse_programmer(log).unwrap().flash_bytes,
+            Some(131_072)
+        );
+        for tail in [
+            "Device ID: 0x411",
+            "Chip ID: 0x411",
+            "Flash size: 1 MiB",
+            "NVM size: 1 MiB",
+        ] {
+            assert_eq!(
+                ChipInformation::parse_programmer(&format!("{log}\n{tail}"))
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::TargetChanged
+            );
+        }
+        let equivalent = format!("{log}\nChip ID: 0x0410\nFlash size: 128 KiB");
+        assert_eq!(
+            ChipInformation::parse_programmer(&equivalent).unwrap(),
+            ChipInformation::parse_programmer(log).unwrap()
+        );
+        assert_eq!(ChipInformation::parse_capacity(".5 MiB"), Some(524_288));
+        assert!(ChipInformation::parse_programmer("Device ID: 0x+413").is_err());
+        for value in [
+            "1 2 KB",
+            "2.00000000000000001 MB",
+            "1.5 bytes",
+            "18446744073709551615 KiB",
+        ] {
+            assert_eq!(ChipInformation::parse_capacity(value), None);
+        }
+        assert_eq!(
+            FlashCapacityRegister {
+                address: 0,
+                mask: 0
+            }
+            .bytes_from(100),
+            None
+        );
+    }
+
+    #[test]
+    fn reset_requires_positive_evidence_without_conflicting_errors() {
+        for message in [
+            "MCU reset failed",
+            "MCU reset",
+            "System reset",
+            "System reset requested",
+            "MCU reset\nFailed to reset target",
+            "Hard reset is performed only on request",
+            "Error : failed\nHard reset is performed",
+        ] {
+            assert!(!CubeProgrammer::reports_reset(message));
+        }
+        assert!(CubeProgrammer::reports_reset("MCU reset is performed."));
+        assert!(CubeProgrammer::reports_reset(
+            "12:10:15 : Hard reset is performed"
+        ));
+        assert!(CubeProgrammer::reports_reset(
+            "Progress 100%\rSystem reset successful."
+        ));
     }
 
     #[test]
