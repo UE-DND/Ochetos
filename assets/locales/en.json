@@ -56,6 +56,8 @@
   "appearance.dark": "Dark",
   "appearance.light": "Light",
   "appearance.system": "System",
+  "cli.addressOnlyForBin": "Use --addr only with BIN files. ELF and HEX files include their load addresses.",
+  "cli.conflictingTransports": "Choose one connection method and use only its options. Check --method and the device selectors.",
   "cli.chipMismatch": "Connected target does not match the expected chip specification.",
   "cli.configured": "Configured project at {0}.",
   "cli.confirmPrompt": "Continue {0} on {1} ({2})? [y/N]: ",

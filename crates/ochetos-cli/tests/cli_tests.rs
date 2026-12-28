@@ -523,6 +523,59 @@ fn cube_passthrough_preserves_streams_trailing_json_flag_and_exit_code() {
     );
 }
 
+#[test]
+fn contradictory_device_and_image_options_fail_before_tool_discovery() {
+    let empty = TempDir::new("preflight");
+    for args in [
+        &["flash", "erase", "--method", "dfu", "--probe-sn", "A"][..],
+        &["flash", "identify", "--probe-sn", "A", "--port", "COM3"],
+        &["flash", "identify", "--dfu-sn", "D", "--swd-mode", "normal"],
+        &[
+            "flash",
+            "identify",
+            "--method",
+            "swd",
+            "--uart-baud",
+            "57600",
+        ],
+        &["flash", "reset", "--method", "uart"],
+        &[
+            "flash",
+            "write",
+            "--file",
+            "missing.elf",
+            "--addr",
+            "0x08000000",
+        ],
+        &[
+            "serial", "send", "--port", "COM3", "--usb-sn", "B", "--text", "hi",
+        ],
+        &[
+            "serial",
+            "monitor",
+            "--reset",
+            "--duration",
+            "1s",
+            "--swd-freq-khz",
+            "99",
+        ],
+        &["exec", "--timeout", "0", "--", "unused"],
+    ] {
+        let out = ochetos_bin()
+            .args(["--json", "--toolchain-dir"])
+            .arg(empty.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+        assert_eq!(
+            parse_single_json(&out.stdout)["error"]["code"],
+            "invalid_args",
+            "{args:?}"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn invalid_unicode_text_argument_preserves_json_errors() {

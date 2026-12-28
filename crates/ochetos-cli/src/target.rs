@@ -8,7 +8,7 @@ use ochetos_core::cli_support::read_line_cancellable;
 use ochetos_core::command_runner::{CancelToken, ToolLog};
 use ochetos_core::cube_cli::{ChipConnection, ChipInformation, CubeCLI, CubeProgrammer};
 use ochetos_core::error::{ErrorCode, OchetosError};
-use ochetos_core::hardware::{DFUDevice, DeviceDiscovery, STLinkProbe, SerialDevice};
+use ochetos_core::hardware::{DeviceDiscovery, STLinkProbe};
 use ochetos_core::l10n;
 use ochetos_core::project::{FlashMethod, FlashOptions};
 use ochetos_core::stm32_workflow::ConfirmedTarget;
@@ -35,9 +35,10 @@ pub fn evaluate_confirmation(
         || confirm.expect_probe_sn.is_some();
     if has_expect {
         let id_ok = confirm.expect_chip_id.is_none_or(|exp| chip.id == exp);
-        let flash_ok = confirm
-            .expect_flash_kib
-            .is_none_or(|exp| chip.flash_bytes.is_some_and(|b| b / 1024 == exp));
+        let flash_ok = confirm.expect_flash_kib.is_none_or(|exp| {
+            chip.flash_bytes
+                .is_some_and(|b| exp.checked_mul(1024) == Some(b))
+        });
         let probe_ok = confirm
             .expect_probe_sn
             .as_deref()
@@ -58,64 +59,78 @@ pub fn evaluate_confirmation(
     }
 }
 
-pub fn resolve_flash_connection(
-    hw: &TargetArgs,
-) -> std::result::Result<(ChipConnection, FlashMethod), CommandFailure> {
-    let probes = DeviceDiscovery::probes()?;
-    let dfu = DeviceDiscovery::dfu_devices()?;
-    let serial = DeviceDiscovery::serial()?;
-    select_flash_connection_from_inventory(hw, &serial, &probes, &dfu)
+impl TargetArgs {
+    /// Resolve transport-specific flags before starting a build or probing hardware.
+    pub fn requested_method(&self) -> ochetos_core::error::Result<Option<FlashMethod>> {
+        let mut method = self.method.map(crate::args::FlashMethodArg::to_core);
+        for (selected, transport) in [
+            (
+                self.probe_sn.is_some() || self.swd_mode.is_some() || self.swd_freq_khz.is_some(),
+                FlashMethod::Swd,
+            ),
+            (self.dfu_sn.is_some(), FlashMethod::Dfu),
+            (
+                self.port.is_some() || self.usb_sn.is_some() || self.uart_baud.is_some(),
+                FlashMethod::Uart,
+            ),
+        ] {
+            if selected && method.replace(transport).is_some_and(|m| m != transport) {
+                return Err(OchetosError::coded(
+                    ErrorCode::InvalidArgs,
+                    "cli.conflictingTransports",
+                ));
+            }
+        }
+        Ok(method)
+    }
 }
 
-pub fn select_flash_connection_from_inventory(
+/// Discover only the requested transport, or try SWD, DFU and UART in order.
+pub fn resolve_flash_connection(
     hw: &TargetArgs,
-    serial: &[SerialDevice],
-    probes: &[STLinkProbe],
-    dfu: &[DFUDevice],
+    requested: Option<FlashMethod>,
 ) -> std::result::Result<(ChipConnection, FlashMethod), CommandFailure> {
-    let method = hw.method.map_or_else(
-        || {
-            if hw.probe_sn.is_some() {
-                FlashMethod::Swd
-            } else if hw.dfu_sn.is_some() {
-                FlashMethod::Dfu
-            } else if hw.port.is_some() || hw.usb_sn.is_some() {
-                FlashMethod::Uart
-            } else if !probes.is_empty() {
-                FlashMethod::Swd
-            } else if !dfu.is_empty() {
-                FlashMethod::Dfu
-            } else {
-                FlashMethod::Uart
-            }
-        },
-        crate::args::FlashMethodArg::to_core,
-    );
+    if requested.is_none_or(|m| m == FlashMethod::Swd) {
+        let probes = DeviceDiscovery::probes()?;
+        if requested.is_some() || !probes.is_empty() {
+            let probe = select_probe(hw.probe_sn.as_deref(), &probes)?;
+            return Ok((ChipConnection::Swd(probe), FlashMethod::Swd));
+        }
+    }
+    if requested.is_none_or(|m| m == FlashMethod::Dfu) {
+        let devices = DeviceDiscovery::dfu_devices()?;
+        if requested.is_some() || !devices.is_empty() {
+            let device = select_by_serial(
+                hw.dfu_sn.as_deref(),
+                &devices,
+                |d| d.serial_number.as_deref(),
+                dfu_json,
+                "cli.kind.dfu",
+                "--dfu-sn",
+            )?;
+            return Ok((ChipConnection::Dfu(device), FlashMethod::Dfu));
+        }
+    }
+    let port = select_serial_from_list(
+        hw.port.as_deref(),
+        hw.usb_sn.as_deref(),
+        &DeviceDiscovery::serial()?,
+    )?;
+    Ok((ChipConnection::Uart(port), FlashMethod::Uart))
+}
 
-    let conn = match method {
-        FlashMethod::Swd => ChipConnection::Swd(select_by_serial(
-            hw.probe_sn.as_deref(),
-            probes,
-            |p| p.serial_number.as_deref(),
-            probe_json,
-            "cli.kind.swd",
-            "--probe-sn",
-        )?),
-        FlashMethod::Dfu => ChipConnection::Dfu(select_by_serial(
-            hw.dfu_sn.as_deref(),
-            dfu,
-            |d| d.serial_number.as_deref(),
-            dfu_json,
-            "cli.kind.dfu",
-            "--dfu-sn",
-        )?),
-        FlashMethod::Uart => ChipConnection::Uart(select_serial_from_list(
-            hw.port.as_deref(),
-            hw.usb_sn.as_deref(),
-            serial,
-        )?),
-    };
-    Ok((conn, method))
+fn select_probe(
+    sn: Option<&str>,
+    probes: &[STLinkProbe],
+) -> std::result::Result<STLinkProbe, CommandFailure> {
+    select_by_serial(
+        sn,
+        probes,
+        |p| p.serial_number.as_deref(),
+        probe_json,
+        "cli.kind.swd",
+        "--probe-sn",
+    )
 }
 
 fn select_by_serial<T: Clone>(
@@ -261,7 +276,7 @@ pub fn identify_and_confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ochetos_core::hardware::UsbIdentity;
+    use ochetos_core::hardware::{SerialDevice, UsbIdentity};
 
     fn sample_chip(id: u16, flash_kib: usize, probe_sn: Option<&str>) -> ChipInformation {
         ChipInformation {
@@ -292,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_single_and_disambiguated_connections_cleanly() {
+    fn multiple_probes_require_an_exact_serial_number() {
         let p1 = STLinkProbe {
             id: 1,
             label: "ST-LINK A".into(),
@@ -303,13 +318,8 @@ mod tests {
             label: "ST-LINK B".into(),
             serial_number: Some("BBB".into()),
         };
-        let err = select_flash_connection_from_inventory(
-            &TargetArgs::default(),
-            &[],
-            &[p1.clone(), p2.clone()],
-            &[],
-        )
-        .unwrap_err();
+        let probes = [p1, p2];
+        let err = select_probe(None, &probes).unwrap_err();
         assert_eq!(err.error.code(), ErrorCode::DeviceAmbiguous);
         assert_eq!(
             err.partial_data.unwrap()["candidates"]
@@ -319,15 +329,11 @@ mod tests {
             2
         );
 
-        let args = TargetArgs {
-            probe_sn: Some("BBB".into()),
-            ..Default::default()
-        };
-        let (conn, method) =
-            select_flash_connection_from_inventory(&args, &[], &[p1, p2], &[]).unwrap();
-        assert_eq!(method, FlashMethod::Swd);
-        assert!(
-            matches!(conn, ChipConnection::Swd(ref p) if p.serial_number.as_deref() == Some("BBB"))
+        let probe = select_probe(Some("BBB"), &probes).unwrap();
+        assert_eq!(probe.id, 2);
+        assert_eq!(
+            select_probe(Some("CCC"), &probes).unwrap_err().error.code(),
+            ErrorCode::DeviceNotFound
         );
     }
 
@@ -360,6 +366,23 @@ mod tests {
 
         let by_sn = select_serial_from_list(None, Some("SN2"), &[u1, u2]).unwrap();
         assert_eq!(by_sn.id, "/dev/cu.usb2");
+    }
+
+    #[test]
+    fn capacity_confirmation_requires_an_exact_byte_count_even_with_yes() {
+        let mut chip = sample_chip(0x410, 64, None);
+        chip.flash_bytes = Some(64 * 1024 + 1);
+        for expected in [64, usize::MAX] {
+            let confirm = ConfirmArgs {
+                yes: true,
+                expect_flash_kib: Some(expected),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_confirmation(&chip, &confirm, false),
+                ConfirmationDecision::Mismatch
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::args::{
     FlashMethodArg, GlobalArgs, LineEndingArg, MonitorAfterFlashArgs, SerialAction,
-    SerialConfigArgs, SerialPortArgs, SerialSendPayloadArgs, SwdModeArg, TargetArgs,
+    SerialConfigArgs, SerialPortArgs, SerialSendPayloadArgs, TargetArgs,
 };
 use crate::commands::{ensure_tools, flash_options, inst_cube};
 use crate::output::{CommandFailure, OutputMode, emit_event, insert_opt, serial_device_json};
@@ -364,14 +364,14 @@ pub fn run(
                     let hw = TargetArgs {
                         method: Some(FlashMethodArg::Swd),
                         probe_sn,
-                        swd_mode: swd_mode.unwrap_or(SwdModeArg::Normal),
+                        swd_mode,
                         swd_freq_khz,
                         ..Default::default()
                     };
+                    let opts = flash_options(&hw)?;
                     let cli = inst_cube(global)?;
                     ensure_tools(&cli, false, true, cancel)?;
-                    let (conn, method) = resolve_flash_connection(&hw)?;
-                    let opts = flash_options(&hw)?;
+                    let (conn, method) = resolve_flash_connection(&hw, Some(FlashMethod::Swd))?;
                     Some((cli, conn, method, opts))
                 } else {
                     None

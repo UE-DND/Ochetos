@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use ochetos_core::cli_support::SkillTarget;
 use ochetos_core::firmware_image::FirmwareImage;
 use ochetos_core::l10n::AppLanguage;
-use ochetos_core::project::{CMakeBuildType, FlashMethod, FlashOptions, Parity, SwdConnectMode};
+use ochetos_core::project::{CMakeBuildType, FlashMethod, Parity, SwdConnectMode};
 use ochetos_core::serial_traffic::{SerialFormat, SerialLineEnding};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -46,8 +46,8 @@ pub struct GlobalArgs {
     #[arg(short, long, global = true)]
     pub quiet: bool,
 
-    /// Override default operation timeout in seconds.
-    #[arg(long, global = true, value_name = "SECS")]
+    /// Set the timeout for `cube` and `exec` in seconds.
+    #[arg(long, global = true, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
 
     /// Display language for human-readable messages.
@@ -327,7 +327,7 @@ pub enum FlashAction {
     },
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct TargetArgs {
     #[arg(long, value_enum)]
     pub method: Option<FlashMethodArg>,
@@ -335,32 +335,16 @@ pub struct TargetArgs {
     pub probe_sn: Option<String>,
     #[arg(long, value_name = "SN")]
     pub dfu_sn: Option<String>,
-    #[arg(long, value_name = "PORT")]
+    #[arg(long, value_name = "PORT", conflicts_with = "usb_sn")]
     pub port: Option<String>,
     #[arg(long, value_name = "SN")]
     pub usb_sn: Option<String>,
-    #[arg(long, value_enum, default_value_t = SwdModeArg::Normal)]
-    pub swd_mode: SwdModeArg,
+    #[arg(long, value_enum)]
+    pub swd_mode: Option<SwdModeArg>,
     #[arg(long, value_name = "KHZ")]
     pub swd_freq_khz: Option<u32>,
-    #[arg(long, default_value_t = FlashOptions::default().uart_baud_rate, value_name = "BAUD")]
-    pub uart_baud: u32,
-}
-
-// Build-only commands and serial reset create target arguments without going through clap.
-impl Default for TargetArgs {
-    fn default() -> Self {
-        Self {
-            method: None,
-            probe_sn: None,
-            dfu_sn: None,
-            port: None,
-            usb_sn: None,
-            swd_mode: SwdModeArg::Normal,
-            swd_freq_khz: None,
-            uart_baud: FlashOptions::default().uart_baud_rate,
-        }
-    }
+    #[arg(long, value_name = "BAUD")]
+    pub uart_baud: Option<u32>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -518,7 +502,7 @@ pub enum SerialAction {
 
 #[derive(Args, Debug, Clone)]
 pub struct SerialPortArgs {
-    #[arg(long, value_name = "PORT")]
+    #[arg(long, value_name = "PORT", conflicts_with = "usb_sn")]
     pub port: Option<String>,
     #[arg(long, value_name = "SN")]
     pub usb_sn: Option<String>,

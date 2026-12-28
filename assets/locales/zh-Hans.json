@@ -56,6 +56,8 @@
   "appearance.dark": "深色",
   "appearance.light": "浅色",
   "appearance.system": "跟随系统",
+  "cli.addressOnlyForBin": "仅 BIN 文件需要 --addr。ELF 和 HEX 文件已包含加载地址。",
+  "cli.conflictingTransports": "请选择一种连接方式，并仅使用对应的选项。请检查 --method 和设备选择参数。",
   "cli.chipMismatch": "当前连接的目标与预期芯片参数不匹配。",
   "cli.configured": "已完成项目配置：{0}。",
   "cli.confirmPrompt": "确定在 {1}（{2}）上执行 {0} 吗？[y/N]：",

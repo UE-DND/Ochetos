@@ -519,6 +519,7 @@ pub fn project(
             monitor,
         } => {
             let cmd = "project.run";
+            let requested = with_cmd(cmd, hw.requested_method())?;
             let dir = with_cmd(cmd, resolve_project_dir(build.project.as_deref()))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
             let mut cfg = with_cmd(cmd, build_project_config(&build, target, &hw))?;
@@ -558,10 +559,10 @@ pub fn project(
                 }
             };
 
-            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw))?;
+            let image = with_cmd(cmd, FirmwareImage::from_file(&elf, None))?;
+            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             cfg.flash = method;
             with_cmd(cmd, cfg.validate())?;
-            let image = with_cmd(cmd, FirmwareImage::from_file(&elf, None))?;
             let pending_monitor = with_cmd(
                 cmd,
                 PendingSerialMonitor::prepare(&monitor, matches!(method, FlashMethod::Swd)),
@@ -673,10 +674,11 @@ pub fn flash(
     match action {
         FlashAction::Identify { hw } => {
             let cmd = "flash.identify";
+            let requested = with_cmd(cmd, hw.requested_method())?;
             let options = with_cmd(cmd, flash_options(&hw))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
             with_cmd(cmd, ensure_tools(&cli, false, true, cancel))?;
-            let (connection, _) = with_cmd(cmd, resolve_flash_connection(&hw))?;
+            let (connection, _) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             let logs = StreamLogs::new(mode, global.quiet, false, None);
             let chip = with_cmd(
                 cmd,
@@ -707,12 +709,24 @@ pub fn flash(
             monitor,
         } => {
             let cmd = "flash.write";
+            if addr.is_some()
+                && !file
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+            {
+                return Err(CommandFailure::from_error(OchetosError::coded(
+                    ErrorCode::InvalidArgs,
+                    "cli.addressOnlyForBin",
+                ))
+                .with_command(cmd));
+            }
+            let requested = with_cmd(cmd, hw.requested_method())?;
             let options = with_cmd(cmd, flash_options(&hw))?;
             // Validate firmware file and required BIN load address once before touching tools/hardware.
             let image = with_cmd(cmd, FirmwareImage::from_file(&file, addr))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
             with_cmd(cmd, ensure_tools(&cli, false, true, cancel))?;
-            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw))?;
+            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             let cfg = ProjectConfiguration {
                 flash: method,
                 flash_options: options,
@@ -800,10 +814,18 @@ pub fn flash(
         }
         FlashAction::Reset { hw } => {
             let cmd = "flash.reset";
+            if with_cmd(cmd, hw.requested_method())?.is_some_and(|m| m != FlashMethod::Swd) {
+                return Err(CommandFailure::from_error(OchetosError::coded(
+                    ErrorCode::InvalidArgs,
+                    "core.cube.requiresSWD",
+                ))
+                .with_command(cmd));
+            }
+            let requested = Some(FlashMethod::Swd);
             let options = with_cmd(cmd, flash_options(&hw))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
             with_cmd(cmd, ensure_tools(&cli, false, true, cancel))?;
-            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw))?;
+            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             let cfg = ProjectConfiguration {
                 flash: method,
                 flash_options: options,
@@ -836,10 +858,11 @@ pub fn flash(
         }
         FlashAction::Erase { hw, confirm } => {
             let cmd = "flash.erase";
+            let requested = with_cmd(cmd, hw.requested_method())?;
             let options = with_cmd(cmd, flash_options(&hw))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
             with_cmd(cmd, ensure_tools(&cli, false, true, cancel))?;
-            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw))?;
+            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             let cfg = ProjectConfiguration {
                 flash: method,
                 flash_options: options,
@@ -898,10 +921,11 @@ pub fn flash(
         }
         FlashAction::Dump { output, hw } => {
             let cmd = "flash.dump";
+            let requested = with_cmd(cmd, hw.requested_method())?;
             let options = with_cmd(cmd, flash_options(&hw))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
             with_cmd(cmd, ensure_tools(&cli, false, true, cancel))?;
-            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw))?;
+            let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             let cfg = ProjectConfiguration {
                 flash: method,
                 flash_options: options,
@@ -956,10 +980,11 @@ pub fn flash(
             verbose,
         } => {
             let cmd = "flash.optionBytes";
+            let requested = with_cmd(cmd, hw.requested_method())?;
             let options = with_cmd(cmd, flash_options(&hw))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
             with_cmd(cmd, ensure_tools(&cli, false, true, cancel))?;
-            let (connection, _) = with_cmd(cmd, resolve_flash_connection(&hw))?;
+            let (connection, _) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             let logs = StreamLogs::new(mode, global.quiet, false, None);
             let info = with_cmd(
                 cmd,
@@ -1307,9 +1332,11 @@ pub fn flash_options(hw: &TargetArgs) -> Result<FlashOptions> {
         ));
     }
     let opts = FlashOptions {
-        swd_mode: hw.swd_mode.to_core(),
+        swd_mode: hw.swd_mode.unwrap_or_default().to_core(),
         swd_frequency_khz: hw.swd_freq_khz,
-        uart_baud_rate: hw.uart_baud,
+        uart_baud_rate: hw
+            .uart_baud
+            .unwrap_or_else(|| FlashOptions::default().uart_baud_rate),
     };
     opts.validate()?;
     Ok(opts)
