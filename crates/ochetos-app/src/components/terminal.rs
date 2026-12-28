@@ -11,9 +11,9 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::Line;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Config;
-use alacritty_terminal::term::cell::Flags as CellFlags;
+use alacritty_terminal::term::cell::{Cell, Flags as CellFlags};
 use alacritty_terminal::tty::{self, Options as PtyOptions, Shell as PtyShell};
-use alacritty_terminal::vte::ansi::{Color as TermColor, NamedColor};
+use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Confirm, DialogFooter};
@@ -573,28 +573,7 @@ impl ProjectTerminalView {
         let Some(ref pty) = self.pty else {
             return String::new();
         };
-        let guard = pty.term.lock();
-        let grid = guard.grid();
-        let top = -(grid.history_size() as i32);
-        let bottom = grid.screen_lines() as i32;
-        let mut out = String::new();
-        for l in top..bottom {
-            let row = &grid[Line(l)];
-            let mut line_str = String::with_capacity(grid.columns());
-            for c in 0..grid.columns() {
-                let cell = &row[alacritty_terminal::index::Column(c)];
-                if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                    line_str.push(cell.c);
-                }
-            }
-            let trimmed = line_str.trim_end();
-            if !trimmed.is_empty() || !out.is_empty() {
-                out.push_str(trimmed);
-                out.push('\n');
-            }
-        }
-        drop(guard);
-        out.trim_end().to_string()
+        grid_transcript(&pty.term.lock())
     }
 
     fn ensure_grid_size(&mut self, avail_w: f32, avail_h: f32, font_px: f32) {
@@ -624,7 +603,48 @@ impl ProjectTerminalView {
     }
 }
 
-fn extract_grid_rows(term: &Term<TerminalListener>) -> Vec<String> {
+// Display, search offsets and copied output must agree, including concealed cells.
+fn append_cell(text: &mut String, cell: &Cell) {
+    if cell
+        .flags
+        .intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER)
+    {
+        return;
+    }
+    if cell.flags.contains(CellFlags::HIDDEN) {
+        text.push(' ');
+        if cell.flags.contains(CellFlags::WIDE_CHAR) {
+            text.push(' ');
+        }
+        return;
+    }
+    text.push(if cell.c == '\0' { ' ' } else { cell.c });
+    if let Some(marks) = cell.zerowidth() {
+        text.extend(marks);
+    }
+}
+
+fn grid_transcript(term: &Term<impl EventListener>) -> String {
+    let grid = term.grid();
+    let mut out = String::new();
+    for idx in -(grid.history_size() as i32)..(grid.screen_lines() as i32) {
+        let row = &grid[Line(idx)];
+        let start = out.len();
+        for c in 0..grid.columns() {
+            append_cell(&mut out, &row[alacritty_terminal::index::Column(c)]);
+        }
+        if !row[grid.last_column()].flags.contains(CellFlags::WRAPLINE) {
+            out.truncate(start + out[start..].trim_end().len());
+            if !out.is_empty() {
+                out.push('\n');
+            }
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn extract_grid_rows(term: &Term<impl EventListener>) -> Vec<String> {
     let grid = term.grid();
     let history_size = grid.history_size();
     let screen_lines = grid.screen_lines();
@@ -635,9 +655,7 @@ fn extract_grid_rows(term: &Term<TerminalListener>) -> Vec<String> {
         let mut line = String::with_capacity(cols);
         for c in 0..cols {
             let cell = &row[alacritty_terminal::index::Column(c)];
-            if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                line.push(if cell.c == '\0' { ' ' } else { cell.c });
-            }
+            append_cell(&mut line, cell);
         }
         rows.push(line);
     }
@@ -994,14 +1012,16 @@ impl Render for ProjectTerminalView {
                 }
                 let r = row_idx as usize;
                 let cell = indexed.cell;
-                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                let start = texts[r].len();
+                append_cell(&mut texts[r], cell);
+                let end = texts[r].len();
+                if start == end {
                     continue;
                 }
-                let start = texts[r].len();
-                texts[r].push(if cell.c == '\0' { ' ' } else { cell.c });
-                let end = texts[r].len();
 
-                let is_cursor = indexed.point == cursor_pt && exited.is_none();
+                let is_cursor = indexed.point == cursor_pt
+                    && exited.is_none()
+                    && content.cursor.shape != CursorShape::Hidden;
                 let mut fg_hsla = map_term_color(cell.fg, &guard, cx.theme().foreground, cx);
                 let mut bg_hsla = match cell.bg {
                     TermColor::Named(NamedColor::Background) => None,
@@ -1021,12 +1041,14 @@ impl Render for ProjectTerminalView {
                 }
                 let bold = cell.flags.contains(CellFlags::BOLD);
                 let italic = cell.flags.contains(CellFlags::ITALIC);
-                let underline = cell.flags.contains(CellFlags::UNDERLINE);
+                let underline = cell.flags.intersects(CellFlags::ALL_UNDERLINES);
+                let strike = cell.flags.contains(CellFlags::STRIKEOUT);
                 if fg_hsla != cx.theme().foreground
                     || bg_hsla.is_some()
                     || bold
                     || italic
                     || underline
+                    || strike
                 {
                     row_highlights[r].push((
                         start..end,
@@ -1035,6 +1057,15 @@ impl Render for ProjectTerminalView {
                             background_color: bg_hsla,
                             font_weight: bold.then_some(FontWeight::BOLD),
                             font_style: italic.then_some(FontStyle::Italic),
+                            underline: underline.then_some(gpui_kit::UnderlineStyle {
+                                thickness: px(1.),
+                                color: None,
+                                wavy: cell.flags.contains(CellFlags::UNDERCURL),
+                            }),
+                            strikethrough: strike.then_some(gpui_kit::StrikethroughStyle {
+                                thickness: px(1.),
+                                color: None,
+                            }),
                             ..Default::default()
                         },
                     ));
@@ -1238,6 +1269,26 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    #[test]
+    fn transcript_joins_soft_wraps_preserves_marks_and_hides_concealed_cells() {
+        let mut term = Term::new(
+            Config::default(),
+            &TermDims { cols: 6, rows: 5 },
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        parser.advance(
+            &mut term,
+            "abcde中文\r\ne\u{301}\x1b[8mX\x1b[28m!".as_bytes(),
+        );
+        assert_eq!(grid_transcript(&term), "abcde中文\ne\u{301} !");
+        let rows = extract_grid_rows(&term);
+        assert_eq!(rows[2].trim_end(), "e\u{301} !");
+        assert!(!rows.concat().contains('X'));
     }
 
     #[test]
