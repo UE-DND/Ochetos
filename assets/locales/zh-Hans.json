@@ -499,6 +499,7 @@
   "statusBar.guidance.connectSerial": "连接串口设备",
   "statusBar.guidance.installBuildTools": "安装构建工具",
   "statusBar.guidance.installProgrammer": "安装烧录工具",
+  "statusBar.guidance.portInUse": "串口已被占用",
   "statusBar.guidance.selectMonitor": "选择监听串口",
   "statusBar.guidance.selectTarget": "请选择目标",
   "statusBar.guidance.startListening": "开始监听",

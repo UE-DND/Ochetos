@@ -39,12 +39,14 @@ pub fn render_status_bar(ws: &Workspace, owner: &Entity<Workspace>, cx: &App) ->
                             "accessibility.connected"
                         } else if ws.serial_devices.is_empty() {
                             "statusBar.guidance.connectSerial"
-                        } else if ws
-                            .serial_devices
-                            .iter()
-                            .any(|d| Some(&d.id) == p.prefs.selected_monitor_port.as_ref())
+                        } else if let Some(port) = &p.prefs.selected_monitor_port
+                            && ws.serial_devices.iter().any(|d| &d.id == port)
                         {
-                            "statusBar.guidance.startListening"
+                            if ws.port_conflict(port).is_some() {
+                                "statusBar.guidance.portInUse"
+                            } else {
+                                "statusBar.guidance.startListening"
+                            }
                         } else {
                             "statusBar.guidance.selectMonitor"
                         }

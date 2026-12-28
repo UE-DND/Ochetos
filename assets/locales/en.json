@@ -499,6 +499,7 @@
   "statusBar.guidance.connectSerial": "Connect Serial Port",
   "statusBar.guidance.installBuildTools": "Install Build Tools",
   "statusBar.guidance.installProgrammer": "Install Programmer",
+  "statusBar.guidance.portInUse": "Serial port in use",
   "statusBar.guidance.selectMonitor": "Select a port to monitor",
   "statusBar.guidance.selectTarget": "Select a target",
   "statusBar.guidance.startListening": "Start listening",

@@ -488,26 +488,16 @@ impl SerialComposer {
         let unavailable = conflict.is_some();
         let locked = connected;
 
-        let port_available = ws
-            .serial_devices
-            .iter()
-            .any(|d| Some(&d.id) == proj.prefs.selected_monitor_port.as_ref());
-
-        let port_label = proj
+        let port = proj
             .prefs
             .selected_monitor_port
             .as_ref()
-            .and_then(|id| ws.serial_devices.iter().find(|d| &d.id == id))
-            .map_or_else(
-                || {
-                    l10n::tr(if ws.serial_devices.is_empty() {
-                        "quickbar.serial.noDevice"
-                    } else {
-                        "quickbar.serial.selectMonitor"
-                    })
-                },
-                |d| d.label.clone(),
-            );
+            .and_then(|id| ws.serial_devices.iter().find(|d| &d.id == id));
+        let port_available = port.is_some();
+        let port_label = port.map_or_else(
+            || l10n::tr("quickbar.serial.selectMonitor"),
+            |d| d.label.clone(),
+        );
 
         let ws_port = self.ws.clone();
         let ws_cfg = self.ws.clone();
@@ -518,7 +508,9 @@ impl SerialComposer {
             .child(
                 ui::compact_dropdown_button("serial-port-btn", port_label)
                     .xsmall()
-                    .tooltip(l10n::tr("help.selectMonitorSerial"))
+                    .when(port_available, |b| {
+                        b.tooltip(l10n::tr("help.selectMonitorSerial"))
+                    })
                     .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut m, _, cx| {
                         let w = ws_port.read(cx);
                         let Some(proj) = w.target(pid) else {

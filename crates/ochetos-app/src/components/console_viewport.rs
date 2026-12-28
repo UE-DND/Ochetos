@@ -343,13 +343,6 @@ impl ConsoleViewport {
             .tool_status
             .as_ref()
             .is_some_and(|s| s.build_issue.is_none());
-        let selected = self.target.and_then(|id| workspace.target(id));
-        let can_listen = selected.is_some_and(|p| {
-            workspace
-                .serial_devices
-                .iter()
-                .any(|d| Some(&d.id) == p.prefs.selected_monitor_port.as_ref())
-        });
         let connected = self
             .target
             .and_then(|id| workspace.monitor(id))
@@ -359,11 +352,10 @@ impl ConsoleViewport {
             ConsoleKind::Build => "console.flash.emptyTitle",
             ConsoleKind::ToolLog => "toolLog.emptyTitle",
             ConsoleKind::Serial if connected => "console.serial.emptyTitleConnected",
-            ConsoleKind::Serial if can_listen => "console.serial.emptyTitleDisconnected",
             ConsoleKind::Serial if workspace.serial_devices.is_empty() => {
                 "quickbar.serial.noDevice"
             }
-            ConsoleKind::Serial => "quickbar.serial.selectMonitor",
+            ConsoleKind::Serial => "console.serial.emptyTitleDisconnected",
         });
         let glyph = if serial && !connected {
             IconName::Unlink
