@@ -64,13 +64,13 @@ impl ConsoleTabState {
 
     /// Resume parsing after a bounded producer batch, discarding incomplete escapes across gaps.
     pub(super) fn append_batch(&mut self, batch: &ConsoleBatch) {
-        if batch.has_gap {
-            self.ansi.reset();
-        }
         self.append_text(&batch.text, batch.has_gap);
     }
 
-    fn append_text(&mut self, text: &str, gap: bool) {
+    pub(super) fn append_text(&mut self, text: &str, gap: bool) {
+        if gap {
+            self.ansi.reset();
+        }
         if text.is_empty() && !gap {
             return;
         }

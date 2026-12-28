@@ -3,7 +3,14 @@ use super::{
     l10n, theme,
 };
 
+use ochetos_core::serial_traffic::SerialFormat;
+
 impl MonitorState {
+    pub(super) fn drain_rx(&mut self, format: SerialFormat) {
+        let (text, gap) = self.session.drain(format);
+        self.output.append_text(&text, gap);
+    }
+
     pub(super) fn finish_stream(&mut self) {
         let tail = self.session.finish_decoding();
         if !tail.is_empty() {
@@ -12,8 +19,9 @@ impl MonitorState {
         self.output.finish_stream();
     }
 
-    fn disconnect(&mut self) {
+    fn disconnect(&mut self, format: SerialFormat) {
         self.session.disconnect();
+        self.drain_rx(format);
         self.finish_stream();
     }
 }
@@ -40,11 +48,13 @@ impl Workspace {
     }
     pub fn toggle_serial_monitor(&mut self, target: impl Into<Target>, cx: &mut Context<'_, Self>) {
         let target = target.into();
-        let Some(proj) = self.monitor_mut(target) else {
+        let Some(format) = self.target(target).map(|state| state.prefs.receive_format) else {
             return;
         };
-        if proj.session.is_connected() {
-            proj.disconnect();
+        if let Some(proj) = self.monitor_mut(target)
+            && proj.session.is_connected()
+        {
+            proj.disconnect(format);
             proj.output
                 .append_direct(&l10n::tr("status.serialStopped"), LineKind::Info);
             cx.notify();
@@ -86,25 +96,23 @@ impl Workspace {
             session,
             &device,
             &settings,
-            move |bytes| {
-                let bytes = bytes.to_vec();
+            move || {
                 tx_rx.post(move |w, _| {
                     let Some(format) = w.target(target).map(|s| s.prefs.receive_format) else {
                         return;
                     };
                     if let Some(proj) = w.connected_monitor_mut(target, session) {
-                        let decoded = proj.session.decode_received_bytes(&bytes, format);
-                        if !decoded.is_empty() {
-                            proj.output.append_stream(&decoded);
-                        }
+                        proj.drain_rx(format);
                     }
                 });
             },
             move |reason| {
                 let reason = reason.to_string();
                 tx_disc.post(move |w, _| {
-                    if let Some(proj) = w.connected_monitor_mut(target, session) {
-                        proj.disconnect();
+                    if let Some(format) = w.target(target).map(|s| s.prefs.receive_format)
+                        && let Some(proj) = w.connected_monitor_mut(target, session)
+                    {
+                        proj.disconnect(format);
                         proj.output.append_direct(&reason, LineKind::Warning);
                     }
                 });

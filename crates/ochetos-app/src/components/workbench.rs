@@ -304,9 +304,7 @@ impl WorkbenchView {
                 if kind == ConsoleKind::Serial
                     && let Some(project) = w.monitor_mut(pid)
                 {
-                    project.session.reset_decoder();
-                    project.session.total_rx_bytes = 0;
-                    project.session.total_tx_bytes = 0;
+                    project.session.clear();
                 }
                 cx.notify();
             }

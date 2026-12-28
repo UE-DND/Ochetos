@@ -554,6 +554,7 @@ impl Workspace {
                 }
             }
             if reset_decoder && let Some(m) = self.monitor_mut(id) {
+                m.drain_rx(format);
                 m.finish_stream();
             }
             self.persist_target_prefs(id);
