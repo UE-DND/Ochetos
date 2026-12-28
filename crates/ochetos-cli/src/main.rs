@@ -44,7 +44,7 @@ fn parse_lang_value(val: &str) -> LangArg {
     }
 }
 
-fn detect_preparse_mode_and_lang(raw_args: &[String]) -> (OutputMode, LangArg) {
+fn detect_preparse_mode_and_lang(raw_args: &[std::ffi::OsString]) -> (OutputMode, LangArg) {
     let cmd = Cli::command();
     let mut value_longs = HashSet::new();
     let mut value_shorts = HashSet::new();
@@ -52,12 +52,15 @@ fn detect_preparse_mode_and_lang(raw_args: &[String]) -> (OutputMode, LangArg) {
 
     let mut mode = OutputMode::Human;
     let mut lang = LangArg::System;
-    let mut iter = raw_args.iter().skip(1);
+    let mut iter = raw_args
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_str().unwrap_or(""));
     while let Some(arg) = iter.next() {
         if arg == "--" {
             break;
         }
-        match arg.as_str() {
+        match arg {
             "--json" => mode = OutputMode::Json,
             "--jsonl" => mode = OutputMode::Jsonl,
             "--lang" => {
@@ -83,7 +86,7 @@ fn detect_preparse_mode_and_lang(raw_args: &[String]) -> (OutputMode, LangArg) {
 }
 
 fn main() -> ExitCode {
-    let raw_args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<_> = std::env::args_os().collect();
     let (pre_mode, pre_lang) = detect_preparse_mode_and_lang(&raw_args);
     l10n::set_language(pre_lang.to_app_language());
 

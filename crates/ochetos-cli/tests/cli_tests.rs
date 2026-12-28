@@ -522,3 +522,20 @@ fn cube_passthrough_preserves_streams_trailing_json_flag_and_exit_code() {
             .contains("boom")
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn invalid_unicode_text_argument_preserves_json_errors() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = ochetos_bin()
+        .args(["serial", "send", "--text"])
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        parse_single_json(&out.stdout)["error"]["code"],
+        "invalid_args"
+    );
+}
