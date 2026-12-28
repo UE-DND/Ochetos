@@ -7,6 +7,8 @@ use crate::workspace::{Target, Workspace, commands};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::live_region::LiveRegion;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
     Action, App, Context, Entity, FocusHandle, Subscription, WeakEntity, Window, div, prelude::*,
@@ -266,19 +268,22 @@ impl Render for ConsoleFindBar {
         let snap = self.snapshot(cx);
         let has_query = !snap.query.is_empty();
         let has_error = snap.error.is_some();
-        let no_matches = has_query && !has_error && snap.total == 0;
-
-        let count_label = if snap.total == 0 {
-            "0 / 0".to_string()
+        let status = if has_error {
+            l10n::tr("search.invalidRegex")
+        } else if !has_query {
+            String::new()
+        } else if snap.total == 0 {
+            l10n::tr("search.noMatches")
         } else {
-            format!("{} / {}", snap.active_idx, snap.total)
+            l10n::tr_args(
+                "search.position",
+                &[&snap.active_idx.to_string(), &snap.total.to_string()],
+            )
         };
-        let count_color = if no_matches {
+        let status_color = if has_error {
             cx.theme().danger
-        } else if snap.total > 0 {
-            cx.theme().secondary_foreground
         } else {
-            cx.theme().muted_foreground
+            cx.theme().secondary_foreground
         };
 
         let ws_case = self.ws.clone();
@@ -293,6 +298,7 @@ impl Render for ConsoleFindBar {
 
         h_flex()
             .id("console-find-bar")
+            .flex_wrap()
             .key_context("FindBar")
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 this.navigate_history(true, window, cx);
@@ -401,72 +407,140 @@ impl Render for ConsoleFindBar {
                             ),
                     ),
             )
+            // Keep all navigation controls together below the input in narrow panes.
             .child(
-                div()
-                    .min_w(px(40.))
-                    .text_size(type_scale::CAPTION)
-                    .text_color(count_color)
-                    .child(count_label),
-            )
-            .children(
-                [
-                    (
-                        "find-prev-btn",
-                        IconName::ArrowUp,
-                        "action.findPrevious",
-                        &commands::FindPrevMatch as &dyn Action,
-                        false,
-                    ),
-                    (
-                        "find-next-btn",
-                        IconName::ArrowDown,
-                        "action.findNext",
-                        &commands::FindNextMatch as &dyn Action,
-                        true,
-                    ),
-                ]
-                .map(|(id, icon_name, tip_key, action, forward)| {
-                    let ws = ws_nav.clone();
-                    let target = target_nav.clone();
-                    let query_for_history = snap.query.clone();
-                    let this = cx.entity();
-                    Button::new(id)
-                        .ghost()
-                        .icon(icon(icon_name))
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .flex_grow(1.)
+                    .child(
+                        div()
+                            .id("find-status")
+                            .min_w(px(104.))
+                            .flex_shrink_0()
+                            .when_some(snap.error, |d, err| {
+                                d.tooltip(move |window, cx| {
+                                    Tooltip::new(err.clone()).build(window, cx)
+                                })
+                            })
+                            .child(
+                                LiveRegion::new("find-feedback", status)
+                                    .text_size(type_scale::CAPTION)
+                                    .text_color(status_color),
+                            ),
+                    )
+                    .children(
+                        [
+                            (
+                                "find-prev-btn",
+                                IconName::ArrowUp,
+                                "action.findPrevious",
+                                &commands::FindPrevMatch as &dyn Action,
+                                false,
+                            ),
+                            (
+                                "find-next-btn",
+                                IconName::ArrowDown,
+                                "action.findNext",
+                                &commands::FindNextMatch as &dyn Action,
+                                true,
+                            ),
+                        ]
+                        .map(
+                            |(id, icon_name, tip_key, action, forward)| {
+                                let ws = ws_nav.clone();
+                                let target = target_nav.clone();
+                                let query_for_history = snap.query.clone();
+                                let this = cx.entity();
+                                Button::new(id)
+                                    .ghost()
+                                    .icon(icon(icon_name))
+                                    .small()
+                                    .disabled(snap.total == 0)
+                                    .accessibility_label(l10n::tr(tip_key))
+                                    .tooltip_with_action(l10n::tr(tip_key), action, None)
+                                    .on_click(move |_, _, cx| {
+                                        this.update(cx, |bar, cx| {
+                                            bar.record_history(query_for_history.clone(), cx);
+                                        });
+                                        step_target_match(&ws, &target, forward, cx);
+                                    })
+                            },
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        ui::icon_button(
+                            "find-close-btn",
+                            IconName::Close,
+                            l10n::tr("accessibility.closeSearch"),
+                        )
                         .small()
-                        .disabled(snap.total == 0)
-                        .accessibility_label(l10n::tr(tip_key))
-                        .tooltip_with_action(l10n::tr(tip_key), action, None)
-                        .on_click(move |_, _, cx| {
-                            this.update(cx, |bar, cx| {
-                                bar.record_history(query_for_history.clone(), cx);
-                            });
-                            step_target_match(&ws, &target, forward, cx);
-                        })
-                }),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close(window, cx);
+                        })),
+                    ),
             )
-            .when_some(snap.error, |d, err| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(type_scale::CAPTION)
-                        .text_color(cx.theme().danger)
-                        .child(format!("{}: {err}", l10n::tr("search.invalidRegex"))),
-                )
-            })
-            .when(!has_error, |d| d.child(div().flex_1()))
-            .child(
-                ui::icon_button(
-                    "find-close-btn",
-                    IconName::Close,
-                    l10n::tr("accessibility.closeSearch"),
-                )
-                .small()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.close(window, cx);
-                })),
-            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::console_viewport::ConsoleViewport;
+    use crate::preferences::{Page, PreferencesStore};
+    use gpui_kit::{TestAppContext, VisualTestContext, size};
+    use uuid::Uuid;
+
+    #[gpui_kit::test]
+    fn search_announces_results_no_matches_and_errors_in_a_narrow_pane(cx: &mut TestAppContext) {
+        let _guard = crate::lock_workspace_test();
+        cx.update(gpui_kit::init);
+        let root = std::env::temp_dir().join(format!("ochetos-find-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _cleanup =
+            std::mem::DropGuard::new(root.clone(), |dir| std::fs::remove_dir_all(dir).unwrap());
+        let mut store = PreferencesStore::load_or_default(root.join("settings.json")).unwrap();
+        store.data_mut().auto_check_updates = false;
+        store.data_mut().last_page = Some(Page::Flash);
+        let ws = cx.new(|cx| Workspace::initialize(store, cx));
+        let owner = ws.clone();
+        let window = cx.open_window(size(px(320.), px(160.)), move |window, cx| {
+            ConsoleViewport::new(ConsoleKind::Build, Some(Target::Flash), owner, window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        ws.update(&mut cx, |w, cx| {
+            let tab = w.active_tab_mut().unwrap();
+            tab.append_stream("one two one\n");
+            tab.open_find(false);
+            tab.set_search_options(SearchOptions {
+                regex: true,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        for (query, expected) in [
+            ("one", l10n::tr_args("search.position", &["1", "2"])),
+            ("seven", l10n::tr("search.noMatches")),
+            ("(", l10n::tr("search.invalidRegex")),
+        ] {
+            ws.update(&mut cx, |w, cx| {
+                w.active_tab_mut().unwrap().set_query(query.into());
+                cx.notify();
+            });
+            let tree = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.debug_a11y_tree_json().unwrap()
+            });
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            let nodes = tree["nodes"].as_object().unwrap();
+            let status = nodes
+                .values()
+                .find(|n| n["aria"]["role"] == "Status")
+                .unwrap();
+            assert_eq!(status["aria"]["label"], expected);
+            assert_eq!(status["aria"]["value"], expected);
+        }
     }
 }

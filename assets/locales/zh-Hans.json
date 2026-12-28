@@ -358,6 +358,8 @@
   "quickbar.uart.flashBaud": "烧录波特率",
   "search.caseSensitive": "区分大小写",
   "search.invalidRegex": "无效的正则表达式",
+  "search.noMatches": "无匹配项",
+  "search.position": "{0} / {1}",
   "search.regex": "使用正则表达式",
   "search.wholeWord": "全字匹配",
   "serial.command.hex": "十六进制字节，例如 01 02 FF",
