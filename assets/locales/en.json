@@ -426,7 +426,7 @@
   "settings.skill.requiresCli": "Also installs the Ochetos CLI for all users.",
   "settings.skill.title": "Agent Skill",
   "settings.terminalManagedPATH": "Prefer Ochetos Tools in New Terminals",
-  "settings.terminalManagedPATHHelp": "New terminals skip shell startup files.",
+  "settings.terminalManagedPATHHelp": "When enabled, supported shells skip startup files.",
   "settings.terminalMinimumContrast": "Minimum Terminal Text Contrast",
   "settings.terminalMinimumContrastHelp": "Use 0–106. Set to 0 to preserve the original colors.",
   "settings.updates.announcement": "Update information for version {0}",
