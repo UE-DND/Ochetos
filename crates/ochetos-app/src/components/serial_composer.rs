@@ -18,6 +18,7 @@ use gpui_kit::{
 use ochetos_core::l10n;
 use ochetos_core::project::{Parity, SerialSettings};
 use ochetos_core::serial_traffic::{SerialCommand, SerialFormat, SerialLineEnding, SerialSnippet};
+use std::borrow::Cow;
 use uuid::Uuid;
 
 pub struct SerialComposer {
@@ -27,7 +28,7 @@ pub struct SerialComposer {
     snippet_name: Entity<InputState>,
     snippets_open: bool,
     snippets_animation: PanelAnimation,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl SerialComposer {
@@ -58,11 +59,20 @@ impl SerialComposer {
             &input,
             window,
             move |this, input_entity, event, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+                if matches!(event, InputEvent::PressEnter { .. }) {
                     Self::submit_text(this.target, input_entity, &this.ws, window, cx);
                 }
             },
         );
+        // Programmatic clears notify observers without emitting InputEvent::Change.
+        let mut was_empty = true;
+        let observe_input = cx.observe(&input, move |_, input, cx| {
+            let empty = input.read(cx).text().len() == 0;
+            if empty != was_empty {
+                was_empty = empty;
+                cx.notify();
+            }
+        });
 
         let observe = cx.observe_in(&ws, window, move |this, ws, window, cx| {
             let next_key = command_key(ws.read(cx));
@@ -87,7 +97,7 @@ impl SerialComposer {
             snippet_name,
             snippets_open: false,
             snippets_animation: PanelAnimation::new(false),
-            _subscriptions: [sub, observe],
+            _subscriptions: [sub, observe, observe_input],
         }
     }
 
@@ -100,12 +110,19 @@ impl SerialComposer {
     ) {
         let text = input.read(cx).value();
         let send = owner.update(cx, |w, cx| {
+            let session = &w.monitor(target)?.session;
+            if !session.is_connected() || session.sending {
+                return None;
+            }
             let p = w.target(target)?;
             let command = SerialCommand {
                 input: text.to_string(),
                 format: p.prefs.send_format,
                 line_ending: p.prefs.line_ending.unwrap_or(SerialLineEnding::None),
             };
+            if command.input.is_empty() && command.line_ending == SerialLineEnding::None {
+                return None;
+            }
             w.send_serial_command(target, command, cx)
         });
         if let Some(send) = send {
@@ -124,6 +141,15 @@ impl SerialComposer {
                 })
                 .detach();
         }
+    }
+}
+
+// Bound text shaping and accessibility labels even for a full 64 KiB payload.
+fn snippet_preview(text: &str) -> Cow<'_, str> {
+    if text.len() <= 256 {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("{}…", &text[..text.floor_char_boundary(256)]))
     }
 }
 
@@ -170,7 +196,8 @@ impl Render for SerialComposer {
         let connected = monitor.session.is_connected();
         let can_send = connected && !monitor.session.sending;
         let ending = proj.prefs.line_ending.unwrap_or(SerialLineEnding::None);
-        let snippets = ws.store.data().serial_snippets.clone();
+        let empty = self.input.read(cx).text().len() == 0 && ending == SerialLineEnding::None;
+        let snippets = &ws.store.data().serial_snippets;
         let ws_ending = self.ws.clone();
         let ws_send = self.ws.clone();
         let input_send = self.input.clone();
@@ -207,8 +234,28 @@ impl Render for SerialComposer {
                         box_d.child(ui::caption(l10n::tr("serial.snippets.empty"), cx))
                     })
                     .children(snippets.iter().map(|snip| {
-                        let s_cmd = snip.command.clone();
                         let snippet_uuid = snip.id;
+                        let command = &snip.command;
+                        let name = snippet_preview(if snip.name.is_empty() {
+                            &command.input
+                        } else {
+                            &snip.name
+                        });
+                        let preview = if snip.name.is_empty()
+                            || snip.name == command.input
+                            || command.input.is_empty()
+                        {
+                            name.to_string()
+                        } else {
+                            l10n::tr_args(
+                                "serial.snippets.preview",
+                                &[&name, &snippet_preview(&command.input)],
+                            )
+                        };
+                        let format = format_label(command.format);
+                        let ending = ending_label(command.line_ending);
+                        let send_label =
+                            l10n::tr_args("serial.snippets.send", &[&name, &format, &ending]);
                         let sid = snippet_uuid.as_u128() as u64;
                         h_flex()
                             .id(("snip-row", sid))
@@ -219,12 +266,18 @@ impl Render for SerialComposer {
                             .py(px(4.))
                             .rounded(px(4.))
                             .bg(cx.theme().sidebar)
-                            .child(div().flex_1().text_size(type_scale::CAPTION).child(
-                                if snip.name == snip.command.input || snip.name.is_empty() {
-                                    snip.command.input.clone()
-                                } else {
-                                    format!("{}: {}", snip.name, snip.command.input)
-                                },
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(type_scale::CAPTION)
+                                    .child(preview),
+                            )
+                            .child(ui::caption(
+                                l10n::tr_args("serial.snippets.encoding", &[&format, &ending]),
+                                cx,
                             ))
                             .child(
                                 Button::new(("snip-send", sid))
@@ -232,9 +285,17 @@ impl Render for SerialComposer {
                                     .outline()
                                     .xsmall()
                                     .label(l10n::tr("serial.send"))
+                                    .accessibility_label(send_label.clone())
+                                    .tooltip(send_label)
                                     .on_click(ui::ws_click(&self.ws, move |w, cx| {
-                                        if let Some(write) =
-                                            w.send_serial_command(pid, s_cmd.clone(), cx)
+                                        if let Some(snip) = w
+                                            .store
+                                            .data()
+                                            .serial_snippets
+                                            .iter()
+                                            .find(|s| s.id == snippet_uuid)
+                                            && let Some(write) =
+                                                w.send_serial_command(pid, snip.command.clone(), cx)
                                         {
                                             write.detach();
                                         }
@@ -243,8 +304,8 @@ impl Render for SerialComposer {
                             .child(
                                 ui::icon_button(
                                     ("snip-del", sid),
-                                    IconName::Close,
-                                    l10n::tr("serial.snippets.delete"),
+                                    IconName::Trash,
+                                    l10n::tr_args("serial.snippets.delete", &[&name]),
                                 )
                                 .small()
                                 .on_click(ui::ws_click(
@@ -261,6 +322,7 @@ impl Render for SerialComposer {
                             .child(
                                 div().flex_1().child(
                                     Input::new(&self.snippet_name)
+                                        .id("snippet-name")
                                         .aria_label(l10n::tr("serial.snippets.nameLabel"))
                                         .xsmall(),
                                 ),
@@ -269,15 +331,13 @@ impl Render for SerialComposer {
                                 Button::new("snip-save-btn")
                                     .primary()
                                     .small()
+                                    .disabled(empty)
                                     .label(l10n::tr("serial.snippets.save"))
-                                    .on_click(move |_, _, cx| {
-                                        let name = snip_name_ent.read(cx).value().to_string();
+                                    .on_click(move |_, window, cx| {
+                                        let name = snip_name_ent.read(cx).value();
                                         let input = snip_cmd_ent.read(cx).value().to_string();
-                                        if input.is_empty() {
-                                            return;
-                                        }
-                                        ws_add_snip.update(cx, |w, cx| {
-                                            let Some(p) = w.target(pid) else { return };
+                                        let saved = ws_add_snip.update(cx, |w, cx| {
+                                            let Some(p) = w.target(pid) else { return false };
                                             let command = SerialCommand {
                                                 input,
                                                 format: p.prefs.send_format,
@@ -286,19 +346,27 @@ impl Render for SerialComposer {
                                                     .line_ending
                                                     .unwrap_or(SerialLineEnding::None),
                                             };
+                                            let name = if name.trim().is_empty()
+                                                && command.input.is_empty()
+                                            {
+                                                ending_label(command.line_ending)
+                                            } else {
+                                                name.trim().to_owned()
+                                            };
                                             w.add_snippet(
                                                 SerialSnippet {
                                                     id: Uuid::new_v4(),
-                                                    name: if name.trim().is_empty() {
-                                                        command.input.clone()
-                                                    } else {
-                                                        name
-                                                    },
+                                                    name,
                                                     command,
                                                 },
                                                 cx,
-                                            );
+                                            )
                                         });
+                                        if saved {
+                                            snip_name_ent.update(cx, |field, cx| {
+                                                field.set_value("", window, cx);
+                                            });
+                                        }
                                     }),
                             ),
                     );
@@ -398,7 +466,7 @@ impl Render for SerialComposer {
                         )
                         .small()
                         .selected(self.snippets_open)
-                        .toggled(self.snippets_open)
+                        .aria_expanded(self.snippets_open)
                         .on_click(move |_, _, cx| {
                             this_snip.update(cx, |s, cx| {
                                 s.snippets_open = !s.snippets_open;
@@ -409,6 +477,7 @@ impl Render for SerialComposer {
                     .child(
                         div().flex_1().min_w(px(80.)).child(
                             Input::new(&self.input)
+                                .id("serial-command-input")
                                 .aria_label(l10n::tr("serial.command.label"))
                                 .small(),
                         ),
@@ -417,7 +486,8 @@ impl Render for SerialComposer {
                         Button::new("serial-send-btn")
                             .ghost()
                             .small()
-                            .disabled(!can_send)
+                            .disabled(!can_send || empty)
+                            .loading(monitor.session.sending)
                             .icon(icon(IconName::Send))
                             .label(l10n::tr("serial.send"))
                             .on_click(move |_, window, cx| {
@@ -649,5 +719,121 @@ impl SerialComposer {
                         w.toggle_serial_monitor(pid, cx);
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preferences::PreferencesStore;
+    use gpui_kit::{TestAppContext, VisualTestContext, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn quick_commands_preserve_invalid_drafts_and_save_the_selected_encoding(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::lock_workspace_test();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let root = std::env::temp_dir().join(format!("ochetos-command-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("settings.json");
+        let _cleanup = std::mem::DropGuard::new(root, |dir| std::fs::remove_dir_all(dir).unwrap());
+        let mut store = PreferencesStore::load_or_default(file.clone()).unwrap();
+        store.data_mut().auto_check_updates = false;
+        store.data_mut().serial_preferences.send_format = SerialFormat::Hex;
+        let ws = cx.new(|cx| Workspace::initialize(store, cx));
+        let owner = ws.clone();
+        let window = cx.open_window(size(px(490.), px(240.)), move |window, cx| {
+            SerialComposer::new(Target::Serial, owner, window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("serial-snippets-toggle", cx);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("serial-snippets-toggle").expanded(), Some(true));
+            assert_eq!(window.find("snip-save-btn").disabled(), Some(true));
+            window.click("snippet-name", cx);
+            window.input("Ping", cx);
+            window.click("serial-command-input", cx);
+            window.input("A", cx);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("snip-save-btn", cx);
+            assert_eq!(
+                ws.read(cx).store.data().serial_snippets,
+                [] as [SerialSnippet; 0]
+            );
+            assert_eq!(
+                ws.read(cx).status_notice.as_ref().unwrap().1,
+                l10n::tr("core.serial.invalidHEX")
+            );
+            assert_eq!(window.find("snippet-name").value(), Some("Ping"));
+            window.click("serial-command-input", cx);
+            window.press("end", cx);
+            window.input("A", cx);
+        });
+        cx.update(|window, cx| {
+            window.click("snip-save-btn", cx);
+            window.render_frame(cx);
+            let saved = PreferencesStore::load_or_default(file.clone()).unwrap();
+            let command = &saved.data().serial_snippets[0];
+            assert_eq!(command.command.payload().unwrap(), [0xaa]);
+            assert_eq!(command.name, "Ping");
+            let id = command.id.as_u128() as u64;
+            let delete = window.find(("snip-del", id));
+            assert_eq!(
+                delete.label(),
+                Some(l10n::tr_args("serial.snippets.delete", &["Ping"]).as_str())
+            );
+            assert_eq!(window.find(("snip-send", id)).disabled(), Some(true));
+            assert!(delete.bounds().right() <= px(490.));
+            // Force a rename failure after a successful save. The previous
+            // command must stay usable in memory and no temp file may leak.
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            window.click("snippet-name", cx);
+            window.input("Retry", cx);
+            window.click("snip-save-btn", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("snippet-name").value(), Some("Retry"));
+            assert_eq!(
+                ws.read(cx).store.data().serial_snippets,
+                saved.data().serial_snippets
+            );
+            window.click(("snip-del", id), cx);
+            assert_eq!(
+                ws.read(cx).store.data().serial_snippets,
+                saved.data().serial_snippets
+            );
+            assert_eq!(
+                std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+                1
+            );
+            std::fs::remove_dir(&file).unwrap();
+            window.click(("snip-del", id), cx);
+            assert_eq!(
+                PreferencesStore::load_or_default(file)
+                    .unwrap()
+                    .data()
+                    .serial_snippets
+                    .len(),
+                0
+            );
+            let composer = window.root::<SerialComposer>().flatten().unwrap();
+            let input = composer.read(cx).input.clone();
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("snip-save-btn").disabled(), Some(true));
+        });
     }
 }

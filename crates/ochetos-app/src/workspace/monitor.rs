@@ -176,15 +176,33 @@ impl Workspace {
         }))
     }
 
-    pub fn add_snippet(&mut self, snippet: SerialSnippet, cx: &mut Context<'_, Self>) {
+    /// Save only commands that can be encoded and sent in their stored format.
+    pub fn add_snippet(&mut self, snippet: SerialSnippet, cx: &mut Context<'_, Self>) -> bool {
+        if let Err(err) = snippet.command.payload() {
+            self.report_error(err, cx);
+            return false;
+        }
         self.store.data_mut().serial_snippets.push(snippet);
-        self.save_preferences();
+        if let Err(err) = self.store.save() {
+            self.store.data_mut().serial_snippets.pop();
+            self.report_error(l10n::tr_args("error.configSave", &[&err.to_string()]), cx);
+            return false;
+        }
         cx.notify();
+        true
     }
 
     pub fn remove_snippet(&mut self, id: Uuid, cx: &mut Context<'_, Self>) {
-        self.store.data_mut().serial_snippets.retain(|s| s.id != id);
-        self.save_preferences();
+        let snippets = &mut self.store.data_mut().serial_snippets;
+        let Some(index) = snippets.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let removed = snippets.remove(index);
+        if let Err(err) = self.store.save() {
+            self.store.data_mut().serial_snippets.insert(index, removed);
+            self.report_error(l10n::tr_args("error.configSave", &[&err.to_string()]), cx);
+            return;
+        }
         cx.notify();
     }
 }
