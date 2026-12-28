@@ -38,11 +38,8 @@ impl Workspace {
             && (!flash || self.can_program(id))
     }
     pub fn can_reset_flash(&self) -> bool {
-        !self.busy()
-            && matches!(
-                self.resolve_connection(Target::Flash),
-                Ok((ChipConnection::Swd(_), _))
-            )
+        self.flash.state.prefs.configuration.flash == FlashMethod::Swd
+            && self.can_program(Target::Flash)
     }
     pub fn can_program(&self, id: impl Into<Target>) -> bool {
         let id = id.into();

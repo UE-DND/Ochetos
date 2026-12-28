@@ -42,8 +42,7 @@ pub fn render(
     let file_label = file
         .as_ref()
         .map_or_else(|| l10n::tr("flash.dropFile"), |p| p.display().to_string());
-    let connection = ws.resolve_connection(Target::Flash);
-    let has_conflict = conflict.is_some();
+    let can_flash = ws.can_program(Target::Flash);
     let actions = h_flex()
         .gap(px(6.))
         .items_center()
@@ -76,10 +75,8 @@ pub fn render(
             Button::new("flash-file")
                 .small()
                 .primary()
-                .disabled(ws.busy() || file.is_none() || connection.is_err())
-                .when(has_conflict, |button| {
-                    button.opacity(0.5).cursor_not_allowed()
-                })
+                .disabled(!can_flash || !has_file)
+                .when_some(conflict, Button::tooltip)
                 .label(l10n::tr("action.flashFirmware"))
                 .on_click(ui::ws_click(ws_entity, move |w, cx| {
                     if w.report_flash_conflict(Target::Flash, cx) {
@@ -108,7 +105,7 @@ pub fn render(
                 let id = Target::Flash;
                 let conn = w.resolve_connection(id).map(|(c, _)| c);
                 let conflict = w.flash_conflict(id).is_some();
-                let disabled = w.busy() || conn.is_err() || conflict;
+                let disabled = !w.can_program(id);
                 let conflict_clickable = conflict && !w.busy() && conn.is_ok();
                 let conflict_item = |label: String| {
                     let owner = owner.clone();
