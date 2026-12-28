@@ -1,11 +1,12 @@
 use super::{DeviceDiscovery, SerialDevice};
+use crate::command_runner::CancelToken;
 use crate::error::{ErrorCode, OchetosError, Result};
 use crate::l10n;
 use crate::project::{Parity, SerialSettings};
 use serial2::{CharSize, FlowControl, SerialPort, StopBits};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,9 +14,9 @@ use std::time::{Duration, Instant};
 /// and deterministic handle-release barrier on close.
 pub struct SerialConnection {
     pub device: SerialDevice,
-    port: Arc<SerialPort>,
+    writer: Mutex<Option<Arc<SerialPort>>>,
     closed: Arc<AtomicBool>,
-    sending: Mutex<bool>,
+    reader_id: std::thread::ThreadId,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -108,9 +109,9 @@ impl SerialConnection {
 
         Ok(Self {
             device,
-            port,
+            writer: Mutex::new(Some(port)),
             closed,
-            sending: Mutex::new(false),
+            reader_id: handle.thread().id(),
             reader_thread: Mutex::new(Some(handle)),
         })
     }
@@ -119,6 +120,7 @@ impl SerialConnection {
     fn configure_exclusive(port: &SerialPort, device: &SerialDevice) -> Result<()> {
         use std::os::unix::io::AsRawFd;
         const TIOCEXCL: libc::c_ulong = 0x2000_740d;
+        // SAFETY: the borrowed descriptor stays open and TIOCEXCL takes no argument.
         let res = unsafe { libc::ioctl(port.as_raw_fd(), TIOCEXCL) };
         if res != 0 {
             let err = std::io::Error::last_os_error();
@@ -129,34 +131,27 @@ impl SerialConnection {
 
     /// Writes `bytes` synchronously with a 5-second progress stall deadline.
     pub fn send(&self, bytes: &[u8]) -> Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
+        self.send_cancellable(bytes, &CancelToken::new())
+    }
+
+    /// Writes one payload, checking for cancellation between driver writes.
+    /// A cancelled transfer may have sent a prefix of the payload.
+    pub fn send_cancellable(&self, bytes: &[u8], cancel: &CancelToken) -> Result<()> {
+        cancel.check()?;
         let send_err =
             || OchetosError::tr_args("core.hardware.serialSendFailed", &[&self.device.label]);
-        {
-            let mut active = self
-                .sending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *active {
-                return Err(send_err());
-            }
-            *active = true;
-        }
-        let _guard = std::mem::DropGuard::new(&self.sending, |sending| {
-            *sending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        });
-
+        // Hold the only writer for the full payload. Close waits for this guard,
+        // while competing sends fail immediately instead of interleaving bytes.
+        let writer = self.writer.try_lock().map_err(|_| send_err())?;
+        let port = writer.as_ref().ok_or_else(send_err)?;
         let mut offset = 0usize;
         let mut deadline = Instant::now() + Duration::from_secs(5);
         while offset < bytes.len() {
+            cancel.check()?;
             if self.closed.load(Ordering::Acquire) {
                 return Err(send_err());
             }
-            match self.port.write(&bytes[offset..]) {
+            match port.write(&bytes[offset..]) {
                 Ok(n) if n > 0 => {
                     offset += n;
                     deadline = Instant::now() + Duration::from_secs(5);
@@ -177,19 +172,28 @@ impl SerialConnection {
                 }
             }
         }
-        Ok(())
+        drop(writer);
+        cancel.check()
     }
 
-    /// Signals shutdown and blocks until the background reader thread exits and drops the OS handle.
+    /// Stops writes and waits for the reader to release the port. When called
+    /// from a reader callback, the reader exits as soon as the callback returns.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let handle = self
-            .reader_thread
+        self.writer
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
+        // A callback may initiate close while another thread is joining it.
+        // Leave the handle available to external callers and serialize their joins.
+        if self.reader_id != std::thread::current().id() {
+            let mut reader = self
+                .reader_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(handle) = reader.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -226,16 +230,12 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
 
-    #[test]
-    fn full_duplex_pty_roundtrip_and_post_close_send_rejection() {
-        let (stream_a, mut stream_b) = UnixStream::pair().unwrap();
-        stream_a.set_nonblocking(true).unwrap();
-        stream_b
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+    fn serial_pair() -> std::io::Result<(SerialDevice, SerialPort, UnixStream)> {
+        let (stream_a, stream_b) = UnixStream::pair()?;
+        stream_a.set_nonblocking(true)?;
+        stream_b.set_read_timeout(Some(Duration::from_secs(2)))?;
         let port_a = SerialPort::from(OwnedFd::from(stream_a));
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let dev = SerialDevice {
             id: "/dev/cu.test".into(),
             label: "cu.test".into(),
@@ -244,6 +244,58 @@ mod tests {
             product_name: None,
             usb_identity: None,
         };
+        Ok((dev, port_a, stream_b))
+    }
+
+    #[test]
+    fn reader_callback_can_close_before_external_handle_release() {
+        let (dev, port, mut peer) = serial_pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let conn = Arc::new_cyclic(|weak: &std::sync::Weak<SerialConnection>| {
+            let owner = weak.clone();
+            SerialConnection::from_open_port(
+                dev,
+                port,
+                move |_| {
+                    owner.upgrade().unwrap().close();
+                    tx.send(()).unwrap();
+                },
+                |_| {},
+            )
+            .unwrap()
+        });
+        peer.write_all(b"x").unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        conn.close();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_stalled_writer_without_interleaving_payloads() {
+        let (dev, port, mut peer) = serial_pair().unwrap();
+        let conn = SerialConnection::from_open_port(dev, port, |_| {}, |_| {}).unwrap();
+        let cancel = CancelToken::new();
+        let payload = vec![0x5a; 4 * 1024 * 1024];
+        std::thread::scope(|scope| {
+            let transfer = scope.spawn(|| conn.send_cancellable(&payload, &cancel));
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [0x5a]);
+            assert!(conn.send(b"concurrent").is_err());
+            cancel.cancel();
+            assert_eq!(transfer.join().unwrap(), Err(OchetosError::Cancelled));
+        });
+        conn.close();
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).unwrap();
+        assert!(rest.len() + 1 < payload.len());
+        assert!(rest.iter().all(|&byte| byte == 0x5a));
+    }
+
+    #[test]
+    fn full_duplex_pty_roundtrip_and_post_close_send_rejection() {
+        let (dev, port_a, mut stream_b) = serial_pair().unwrap();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let conn = SerialConnection::from_open_port(
             dev,
             port_a,
@@ -254,6 +306,12 @@ mod tests {
         )
         .unwrap();
 
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(
+            conn.send_cancellable(b"discard", &cancel),
+            Err(OchetosError::Cancelled)
+        );
         conn.send(b"PING").unwrap();
         let mut read_buf = [0u8; 16];
         let n = stream_b.read(&mut read_buf).unwrap();
@@ -264,6 +322,7 @@ mod tests {
         assert_eq!(received, b"PONG");
 
         conn.close();
+        assert_eq!(stream_b.read(&mut read_buf).unwrap(), 0);
         assert!(conn.send(b"AFTER").is_err());
     }
 }

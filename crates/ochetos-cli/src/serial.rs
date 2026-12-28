@@ -280,7 +280,9 @@ pub fn run(
                 .map_err(|e| CommandFailure::from_error(e).with_command("serial.list"))?;
             if mode == OutputMode::Human {
                 for p in &ports {
-                    println!("{}\t{}", p.id, p.label);
+                    writeln!(std::io::stdout().lock(), "{}\t{}", p.id, p.label).map_err(|err| {
+                        CommandFailure::from_error(err.into()).with_command("serial.list")
+                    })?;
                 }
             }
             let serial = ports.iter().map(serial_device_json).collect::<Vec<_>>();
@@ -304,7 +306,7 @@ pub fn run(
                 let device = resolve_serial_port(&port)?;
                 let conn = SerialConnection::open(device, &settings, |_| {}, |_| {})?;
                 cancel.check()?;
-                conn.send(&bytes)?;
+                conn.send_cancellable(&bytes, cancel)?;
                 if mode == OutputMode::Human && !quiet {
                     let message = l10n::tr_args(
                         "cli.serialSent",
@@ -474,7 +476,7 @@ fn monitor_open(
     let mut send = |payload: &[u8]| -> Result<()> {
         cancel.check()?;
         check_output()?;
-        conn.send(payload)?;
+        conn.send_cancellable(payload, cancel)?;
         tx_bytes = tx_bytes.saturating_add(payload.len());
         if mode == OutputMode::Jsonl {
             let data = match format {
