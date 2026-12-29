@@ -94,9 +94,16 @@ impl FirmwareImage {
         Self::from_bytes(&Self::read_file(path)?, ext, binary_address)
     }
 
-    /// `CMake` executable targets can have a custom suffix or none at all.
-    pub(crate) fn from_build(path: &Path) -> Result<Self> {
-        Self::from_bytes(&Self::read_file(path)?, "elf", None)
+    /// Reads a `CMake` executable. ELF targets can have any suffix, including none.
+    /// Converted HEX and raw BIN outputs retain their normal address requirements.
+    pub fn from_build(path: &Path, binary_address: Option<u64>) -> Result<Self> {
+        let data = Self::read_file(path)?;
+        let format = if data.starts_with(b"\x7fELF") {
+            "elf"
+        } else {
+            path.extension().and_then(|s| s.to_str()).unwrap_or("elf")
+        };
+        Self::from_bytes(&data, format, binary_address)
     }
 
     fn read_file(path: &Path) -> Result<Vec<u8>> {

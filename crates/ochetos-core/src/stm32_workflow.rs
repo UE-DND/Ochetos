@@ -211,7 +211,11 @@ impl STM32Workflow {
                 });
                 cancel.check()?;
                 interaction.receive(WorkflowEvent::Stage(WorkflowStage::CheckingFirmware));
-                let image = FirmwareImage::from_file(&file, address)?;
+                let image = if standalone {
+                    FirmwareImage::from_file(&file, address)?
+                } else {
+                    FirmwareImage::from_build(&file, address)?
+                };
                 self.flash_image(&image, &target, interaction, cancel, log)
                     .map(|()| WorkflowOutcome::Flashed)
             }
@@ -363,11 +367,7 @@ impl STM32Workflow {
         let elf = self.builder.build(&name, &selection, cancel, log)?;
         cancel.check()?;
         interaction.receive(WorkflowEvent::Stage(WorkflowStage::CheckingFirmware));
-        let image = if needs_programmer {
-            FirmwareImage::from_file(&elf, None)
-        } else {
-            FirmwareImage::from_build(&elf)
-        };
+        let image = FirmwareImage::from_build(&elf, None);
         cancel.check()?;
         let usage = match &image {
             Ok(image) => {
@@ -384,7 +384,12 @@ impl STM32Workflow {
                 Some(usage)
             }
             // An unsupported executable can still be a successful CMake build.
-            Err(error) if error.code() == ErrorCode::InvalidConfig => {
+            Err(error)
+                if matches!(
+                    error.code(),
+                    ErrorCode::InvalidConfig | ErrorCode::MissingBinaryAddress
+                ) =>
+            {
                 if !needs_programmer {
                     log(&format!(
                         "{} {error}\n",

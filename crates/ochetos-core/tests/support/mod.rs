@@ -110,7 +110,7 @@ fn write_file_api(build_dir: &Path, target: &str, registry: Option<&Path>) {
     let reply = build_dir.join(".cmake/api/v1/reply");
     fs::create_dir_all(&reply).unwrap();
     fs::write(build_dir.join("CMakeCache.txt"), b"CMAKE_BUILD_TYPE:STRING=Debug\n").unwrap();
-    let elf_name = format!("{target}.elf");
+
     let gcc_path = registry
         .and_then(|reg| {
             scan_bundles(reg)
@@ -142,7 +142,7 @@ fn write_file_api(build_dir: &Path, target: &str, registry: Option<&Path>) {
     .unwrap();
     fs::write(
         reply.join(format!("target-{target}-1.json")),
-        format!(r#"{{"type":"EXECUTABLE","artifacts":[{{"path":"{elf_name}"}}]}}"#),
+        format!(r#"{{"type":"EXECUTABLE","artifacts":[{{"path":"{target}"}}]}}"#),
     )
     .unwrap();
 }
@@ -286,7 +286,7 @@ fn main() {
                 .array_windows::<2>()
                 .find(|[flag, _]| flag == "--target")
                 .map_or_else(|| "app".into(), |[_, val]| val.clone());
-            fs::write(build_dir.join(format!("{target}.elf")), minimal_arm_elf()).unwrap();
+            fs::write(build_dir.join(target), minimal_arm_elf()).unwrap();
             return;
         }
         if let Some(pos) = args.iter().position(|a| a == "-B") {

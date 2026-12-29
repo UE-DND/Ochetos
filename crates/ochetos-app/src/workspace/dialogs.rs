@@ -46,7 +46,7 @@ impl Workspace {
             .to_string_lossy();
         Self::choose_destination(owner, &name, cx, move |_, path, cx| {
             Self::export_file(cx, move || {
-                let image = ochetos_core::firmware_image::FirmwareImage::from_file(&source, None)?;
+                let image = ochetos_core::firmware_image::FirmwareImage::from_build(&source, None)?;
                 let bytes = if binary {
                     image.flat_binary(0xff)?.1
                 } else {

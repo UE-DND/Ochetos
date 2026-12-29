@@ -231,7 +231,10 @@ impl Workspace {
         let Some(cli) = self.cube_cli.clone() else {
             return self.report_error(l10n::tr("core.workflow.requireCube"), cx);
         };
-        if let PendingSafetyAction::FlashFile { file, .. } = &action
+        if let PendingSafetyAction::FlashFile {
+            file,
+            standalone: true,
+        } = &action
             && !file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 ["bin", "elf", "axf", "hex", "out"]
                     .iter()
@@ -420,8 +423,12 @@ impl Workspace {
                 }
                 let require_bin_address = matches!(
                     &action,
-                    PendingSafetyAction::FlashFile { file, .. }
+                    PendingSafetyAction::FlashFile { file, standalone }
                         if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin"))
+                            // A measured CMake executable already supplied its own addresses.
+                            && (*standalone || !matches!(target, Target::Project(id)
+                                if self.project(id).and_then(|p| p.last_artifact.as_ref())
+                                    .is_some_and(|a| a.path == *file && a.usage.is_some())))
                 );
                 self.pending_confirmation = Some(PendingHardwareConfirmation {
                     target,

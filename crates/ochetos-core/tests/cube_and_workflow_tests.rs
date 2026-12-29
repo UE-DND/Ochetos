@@ -440,8 +440,11 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
     else {
         unreachable!("the selected executable should build without a probe")
     };
+    // CMake need not add an extension. Build, Run and Flash Last Build must
+    // agree on the image without weakening standalone file validation.
+    assert_eq!(path.extension(), None);
     let artifact = WorkflowEvent::BuiltArtifact {
-        path,
+        path: path.clone(),
         usage: Some(FirmwareUsage {
             load_bytes: 64,
             required_flash_bytes: Some(64),
@@ -537,6 +540,22 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
         target_connection: None,
         configure_fresh: false,
     };
+    assert_eq!(
+        workflow
+            .execute(
+                WorkflowAction::Flash {
+                    file: path,
+                    address: None,
+                    standalone: false,
+                },
+                &ctx_confirmed,
+                &interaction,
+                &cancel,
+                &log
+            )
+            .unwrap(),
+        WorkflowOutcome::Flashed
+    );
     // Confirmation alone must never supply a default address for raw bytes.
     for address in [None, Some(0x1_0000_0000)] {
         let err = workflow

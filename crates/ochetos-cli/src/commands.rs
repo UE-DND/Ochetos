@@ -565,7 +565,7 @@ pub fn project(
                 }
             };
 
-            let image = with_cmd(cmd, FirmwareImage::from_file(&elf, None))?;
+            let image = with_cmd(cmd, FirmwareImage::from_build(&elf, None))?;
             let (connection, method) = with_cmd(cmd, resolve_flash_connection(&hw, requested))?;
             cfg.flash = method;
             with_cmd(cmd, cfg.validate())?;
