@@ -221,6 +221,12 @@ impl SerialDecoder {
         text
     }
 
+    /// Whether a character has started but needs more bytes before it can be decoded.
+    #[must_use]
+    pub const fn has_partial_character(&self) -> bool {
+        !self.bytes.is_empty()
+    }
+
     /// Finishes the stream, replacing any trailing incomplete UTF-8 sequence with U+FFFD.
     pub fn finish(&mut self) -> String {
         String::from_utf8_lossy_owned(std::mem::take(&mut self.bytes))

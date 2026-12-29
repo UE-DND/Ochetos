@@ -65,6 +65,7 @@ pub struct SerialMonitorSession {
     pub active_port: Option<String>,
     connection: Option<Arc<SerialConnection>>,
     decoder: SerialDecoder,
+    partial_since: Option<u128>,
     hex_view: SerialHexView,
     pub total_rx_bytes: usize,
     pub total_tx_bytes: usize,
@@ -82,6 +83,7 @@ impl SerialMonitorSession {
             active_port: None,
             connection: None,
             decoder: SerialDecoder::new(),
+            partial_since: None,
             hex_view: SerialHexView::new(),
             total_rx_bytes: 0,
             total_tx_bytes: 0,
@@ -159,13 +161,16 @@ impl SerialMonitorSession {
 
     fn reset_decoder(&mut self) {
         self.decoder = SerialDecoder::new();
+        self.partial_since = None;
         self.hex_view = SerialHexView::new();
     }
 
     /// Complete the last text character and close the current hexadecimal row.
-    pub(super) fn finish_decoding(&mut self) -> String {
+    pub(super) fn finish_decoding(&mut self) -> Option<(String, u128)> {
         self.hex_view = SerialHexView::new();
-        self.decoder.finish()
+        self.partial_since
+            .take()
+            .map(|time| (self.decoder.finish(), time))
     }
 
     /// Decode outside the producer lock and report any gap in the byte stream.
@@ -175,23 +180,37 @@ impl SerialMonitorSession {
         let lost = batch.received - batch.bytes.len();
         if lost > 0 {
             self.reset_decoder();
-            self.total_rx_bytes = self.total_rx_bytes.saturating_add(lost);
         }
+        self.total_rx_bytes = self.total_rx_bytes.saturating_add(batch.received);
         let bytes = batch.bytes.make_contiguous();
         let mut start = 0;
         for (end, millis) in batch.times {
             let end = end - lost;
-            let text = self.decode_received_bytes(&bytes[start..end], format);
-            append(&text, start == 0 && lost > 0, millis);
+            let chunk = &bytes[start..end];
+            let gap = start == 0 && lost > 0;
+            match format {
+                SerialFormat::Hex => append(&self.hex_view.append(chunk), gap, millis),
+                SerialFormat::Text => {
+                    let text = self.decoder.append(chunk);
+                    let mut rest = text.as_str();
+                    // Only the first character can belong to an earlier read.
+                    // New rows after it must use this read's timestamp.
+                    if let Some(ch) = rest.chars().next()
+                        && let Some(time) = self.partial_since.take()
+                    {
+                        let (first, tail) = rest.split_at(ch.len_utf8());
+                        append(first, false, time);
+                        rest = tail;
+                    }
+                    if self.decoder.has_partial_character() {
+                        self.partial_since.get_or_insert(millis);
+                    }
+                    if gap || !rest.is_empty() {
+                        append(rest, gap, millis);
+                    }
+                }
+            }
             start = end;
-        }
-    }
-
-    pub(super) fn decode_received_bytes(&mut self, bytes: &[u8], format: SerialFormat) -> String {
-        self.total_rx_bytes = self.total_rx_bytes.saturating_add(bytes.len());
-        match format {
-            SerialFormat::Text => self.decoder.append(bytes),
-            SerialFormat::Hex => self.hex_view.append(bytes),
         }
     }
 
@@ -214,6 +233,51 @@ impl SerialMonitorSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_changes_separate_rows_and_reset_incomplete_utf8_ansi_and_hex() {
+        use crate::workspace::MonitorState;
+        let mut monitor = MonitorState::new(false);
+        for (format, bytes) in [
+            (SerialFormat::Text, &b"first\xe4"[..]),
+            (SerialFormat::Hex, &[0xab]),
+            (SerialFormat::Text, b"\x1b[31mred\x1b["),
+            (SerialFormat::Hex, &[0x31, 0xff]),
+        ] {
+            monitor.session.pending.lock().unwrap().push(bytes, 10);
+            monitor.drain_rx(format);
+            monitor.finish_stream();
+        }
+        assert_eq!(
+            monitor.output.buffer.transcript(),
+            "first�\nAB\nred\n31 FF\n"
+        );
+        let lines = monitor.output.buffer.lines();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[3].style_runs, []);
+    }
+
+    #[test]
+    fn split_and_unfinished_characters_keep_the_time_of_the_first_byte() {
+        use crate::workspace::MonitorState;
+        let mut monitor = MonitorState::new(true);
+        let pending = monitor.session.pending.clone();
+        let receive = |bytes: &[u8], time| pending.lock().unwrap().push(bytes, time);
+        receive(b"start\n\xe4", 2);
+        monitor.drain_rx(SerialFormat::Text);
+        receive(b"\xb8", 5);
+        receive(b"\xad\nnext\n\xf0", 9);
+        receive(b"\x9f", 13);
+        monitor.drain_rx(SerialFormat::Text);
+        monitor.finish_stream();
+        assert_eq!(
+            monitor.output.transcript(),
+            "+00:00:00.002  start\n+00:00:00.002  中\n+00:00:00.009  next\n+00:00:00.009  �\n"
+        );
+        monitor.output.open_find(false);
+        monitor.output.set_query("00.009".into());
+        assert_eq!(monitor.output.search_results.matches.len(), 2);
+    }
 
     #[test]
     fn timestamps_survive_batched_reads_format_changes_and_search_toggles() {

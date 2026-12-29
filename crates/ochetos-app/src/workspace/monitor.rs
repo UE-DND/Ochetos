@@ -40,15 +40,17 @@ impl MonitorState {
 
     pub(super) fn drain_rx(&mut self, format: SerialFormat) {
         self.session.drain(format, |text, gap, millis| {
-            self.output.append_text(text, gap, Some(&timestamp(millis)));
+            self.output
+                .append_fragment(text, gap, Some(&timestamp(millis)));
         });
+        self.output.refresh_search();
     }
 
     pub(super) fn finish_stream(&mut self) {
-        let tail = self.session.finish_decoding();
-        if !tail.is_empty() {
-            let stamp = timestamp(self.session.started.elapsed().as_millis());
-            self.output.append_text(&tail, false, Some(&stamp));
+        if let Some((tail, millis)) = self.session.finish_decoding() {
+            self.output
+                .append_fragment(&tail, false, Some(&timestamp(millis)));
+            self.output.refresh_search();
         }
         self.output.finish_stream();
     }
@@ -141,6 +143,12 @@ impl Workspace {
             return Ok(());
         };
         let reconnecting = proj.session.reconnecting.is_some();
+        // The reader can deliver bytes before connect returns.
+        let listening_at = if reconnecting {
+            proj.session.started.elapsed().as_millis()
+        } else {
+            0
+        };
         proj.session.connect(
             session,
             device,
@@ -175,9 +183,10 @@ impl Workspace {
             },
         )?;
         proj.session.unique_identity = identity;
-        proj.log(
+        proj.output.append_entry(
             &l10n::tr_args("status.serialListening", &[&device.label]),
             LineKind::Success,
+            Some(&timestamp(listening_at)),
         );
         Ok(())
     }
@@ -507,27 +516,5 @@ mod tests {
                     .auto_reconnect
             );
         });
-    }
-
-    #[test]
-    fn format_changes_separate_rows_and_reset_incomplete_utf8_ansi_and_hex() {
-        let mut monitor = MonitorState::new(false);
-        for (format, bytes) in [
-            (SerialFormat::Text, &b"first\xe4"[..]),
-            (SerialFormat::Hex, &[0xab]),
-            (SerialFormat::Text, b"\x1b[31mred\x1b["),
-            (SerialFormat::Hex, &[0x31, 0xff]),
-        ] {
-            let text = monitor.session.decode_received_bytes(bytes, format);
-            monitor.output.append_stream(&text);
-            monitor.finish_stream();
-        }
-        assert_eq!(
-            monitor.output.buffer.transcript(),
-            "first�\nAB\nred\n31 FF\n"
-        );
-        let lines = monitor.output.buffer.lines();
-        assert_eq!(lines.len(), 4);
-        assert_eq!(lines[3].style_runs, []);
     }
 }

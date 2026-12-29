@@ -86,15 +86,18 @@ impl ConsoleTabState {
 
     #[cfg(test)]
     pub fn append_stream(&mut self, text: &str) {
-        self.append_text(text, false, None);
+        self.append_fragment(text, false, None);
+        self.refresh_search();
     }
 
     /// Resume parsing after a bounded producer batch, discarding incomplete escapes across gaps.
     pub(super) fn append_batch(&mut self, batch: &ConsoleBatch) {
-        self.append_text(&batch.text, batch.has_gap, None);
+        self.append_fragment(&batch.text, batch.has_gap, None);
+        self.refresh_search();
     }
 
-    pub(super) fn append_text(&mut self, text: &str, gap: bool, timestamp: Option<&str>) {
+    /// Parse one fragment. Refresh matches once after all fragments in the batch.
+    pub(super) fn append_fragment(&mut self, text: &str, gap: bool, timestamp: Option<&str>) {
         if gap {
             self.ansi.reset();
         }
@@ -111,7 +114,6 @@ impl ConsoleTabState {
                     .append(&seg.text, timestamp, idx == 0 && gap, seg.style);
             }
         }
-        self.refresh_search();
     }
 
     /// Keep partial escape sequences and unterminated rows local to their producer.
@@ -174,7 +176,7 @@ impl ConsoleTabState {
         self.reveal_selection();
     }
 
-    fn refresh_search(&mut self) {
+    pub(super) fn refresh_search(&mut self) {
         if !self.find_open {
             return;
         }
