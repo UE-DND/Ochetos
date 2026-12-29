@@ -24,6 +24,8 @@ ochetos project inspect --json
 ochetos project build [--preset <name>] [--target <name>] --json
 ```
 
+`project build --json` reports `data.usage` without connecting to hardware. Compare the chip capacity with `requiredFlashBytes` when present, otherwise with `flashBytes`. The optional `ramBytes` measures static allocations.
+
 Errors return deduplicated (max 25) `data.diagnostics` (`path`, `line`, `column?`, `message`).
 
 ## Flash & Target Ops

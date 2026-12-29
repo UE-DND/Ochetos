@@ -5,6 +5,7 @@ use crate::workspace::Workspace;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -12,6 +13,7 @@ use gpui_kit::component::separator::Separator;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, StyledExt as _, v_flex};
 use gpui_kit::{AnyElement, App, Div, ElementId, Entity, SharedString, div, prelude::*, px};
+use ochetos_core::firmware::FirmwareUsage;
 use ochetos_core::hardware::ChipReadStatus;
 use ochetos_core::l10n;
 use ochetos_core::project::{CMakeBuildType, FlashMethod, SwdConnectMode};
@@ -29,7 +31,6 @@ pub fn render_project_inspector(
     };
     let proj = &project.state;
     let busy = ws.busy();
-    let usage = project.firmware_usage;
     let cmake = proj.prefs.configuration.cmake.clone();
     let flash_opts = proj.prefs.configuration.flash_options.clone();
     let flash_method = proj.prefs.configuration.flash;
@@ -73,7 +74,11 @@ pub fn render_project_inspector(
         .child(Separator::horizontal())
         .child(
             inspector_section("inspector.firmwareData", 6., cx)
-                .when_some(project.last_artifact.clone(), |d, path| {
+                .when_none(&project.last_artifact, |d| {
+                    d.child(ui::caption(l10n::tr("inspector.firmwareEmpty"), cx))
+                })
+                .when_some(project.last_artifact.as_ref(), |d, artifact| {
+                    let path = artifact.path.clone();
                     let name = path
                         .file_name()
                         .unwrap_or(path.as_os_str())
@@ -95,37 +100,13 @@ pub fn render_project_inspector(
                                     .child(name),
                             ),
                     )
+                    .child(artifact.usage.map_or_else(
+                        || ui::caption(l10n::tr("firmware.usageUnavailable"), cx),
+                        |usage| {
+                            firmware_usage(usage, chip_info.and_then(|chip| chip.flash_bytes), cx)
+                        },
+                    ))
                 })
-                .child(usage.map_or_else(
-                    || {
-                        ui::caption(
-                            l10n::tr(if project.last_artifact.is_some() {
-                                "inspector.capacityUnknown"
-                            } else {
-                                "inspector.firmwareEmpty"
-                            }),
-                            cx,
-                        )
-                        .into_any_element()
-                    },
-                    |u| {
-                        let pct = (u.utilization() * 100.0) as f32;
-                        v_flex()
-                            .gap(px(4.))
-                            .child(div().text_size(type_scale::CAPTION).child(format!(
-                                "{:.1} KiB / {} KiB ({pct:.1}%)",
-                                u.flash_bytes as f64 / 1024.0,
-                                u.flash_capacity / 1024
-                            )))
-                            .child(
-                                Progress::new("insp-flash-usage")
-                                    .value(pct)
-                                    .xsmall()
-                                    .accessibility_label(l10n::tr("inspector.flashLoad")),
-                            )
-                            .into_any_element()
-                    },
-                ))
                 .child({
                     let ws_flash = ws_entity.clone();
                     let flash_conflict = ws.flash_conflict(project_id).is_some();
@@ -259,6 +240,58 @@ pub fn render_project_inspector(
         .into_any_element()
 }
 
+fn firmware_usage(usage: FirmwareUsage, capacity: Option<usize>, cx: &App) -> Div {
+    let mut load = usage.load_label();
+    let mut percent = None;
+    let mut overflow = None;
+    if let Some(required) = usage.required_flash_bytes
+        && let Some(capacity) = capacity.filter(|&n| n > 0)
+    {
+        let size = l10n::byte_count(capacity);
+        if required > capacity {
+            overflow = Some(l10n::tr_args("inspector.flashOverflow", &[&size]));
+        } else {
+            let pct = usage.load_bytes as f64 / capacity as f64 * 100.;
+            load = l10n::tr_args(
+                "inspector.flashUsage",
+                &[&load, &size, &format!("{pct:.1}")],
+            );
+            percent = Some(pct as f32);
+        }
+    }
+
+    v_flex()
+        .gap_1()
+        .text_size(type_scale::CAPTION)
+        .child(Label::new(load).id("insp-load-size").selectable(true))
+        .when_some(percent, |d, pct| {
+            d.child(
+                Progress::new("insp-flash-usage")
+                    .value(pct)
+                    .xsmall()
+                    .accessibility_label(l10n::tr("inspector.flashLoad")),
+            )
+        })
+        .when_some(usage.minimum_flash_label(), |d, minimum| {
+            d.child(
+                Label::new(minimum)
+                    .id("insp-minimum-flash")
+                    .selectable(true),
+            )
+        })
+        .when_some(overflow, |d, warning| {
+            d.child(
+                Label::new(warning)
+                    .id("insp-flash-overflow")
+                    .text_color(cx.theme().danger)
+                    .selectable(true),
+            )
+        })
+        .when_some(usage.ram_label(), |d, ram| {
+            d.child(Label::new(ram).id("insp-ram-size").selectable(true))
+        })
+}
+
 fn inspector_section(title_key: &str, gap: f32, cx: &App) -> Div {
     v_flex().gap(px(gap)).child(section_title(title_key, cx))
 }
@@ -279,4 +312,88 @@ fn section_title(key: &str, cx: &App) -> Div {
         .font_semibold()
         .text_color(cx.theme().foreground)
         .child(l10n::tr(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FirmwareUsage, firmware_usage, l10n};
+    use gpui_kit::{
+        Context, IntoElement, Render, TestAppContext, Window, prelude::*, px, test::TestWindowExt,
+    };
+
+    struct UsageView(Option<usize>);
+
+    impl Render for UsageView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+            firmware_usage(
+                FirmwareUsage {
+                    load_bytes: 8192,
+                    required_flash_bytes: Some(32768),
+                    ram_bytes: Some(1536),
+                },
+                self.0,
+                cx,
+            )
+            .w(px(216.))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn capacity_follows_the_target_and_warns_when_the_last_address_exceeds_flash(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::lock_workspace_test();
+        let _language = std::mem::DropGuard::new(l10n::language(), l10n::set_language);
+        l10n::set_language(l10n::AppLanguage::English);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|_, _| UsageView(None));
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("insp-load-size").value(), Some("Flash 8.0 KiB"));
+            assert_eq!(
+                window.find("insp-ram-size").value(),
+                Some("Static RAM 1.5 KiB")
+            );
+            assert!(window.try_find("insp-flash-usage").is_none());
+            assert!(
+                window
+                    .find("insp-minimum-flash")
+                    .value()
+                    .is_some_and(|s| s.contains("32768 B"))
+            );
+
+            for (capacity, percentage) in [(32768, 25.), (65536, 12.5)] {
+                view.update(cx, |v, cx| {
+                    v.0 = Some(capacity);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let gauge = window.find("insp-flash-usage");
+                assert_eq!(gauge.numeric_value(), Some(percentage));
+                assert_eq!(
+                    gauge.label(),
+                    Some(l10n::tr("inspector.flashLoad").as_str())
+                );
+                assert!(window.try_find("insp-flash-overflow").is_none());
+            }
+            l10n::set_language(l10n::AppLanguage::ZhHans);
+            window.set_rem_size(px(20.));
+            view.update(cx, |v, cx| {
+                v.0 = Some(16384);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("insp-flash-usage").is_none());
+            let warning = window.find("insp-flash-overflow");
+            assert!(warning.visible());
+            assert!(warning.value().is_some_and(|s| s.contains("16.0 KiB")));
+            let ram = window.find("insp-ram-size");
+            assert_eq!(ram.value(), Some("静态 RAM 1.5 KiB"));
+            assert!(warning.bounds().bottom() <= ram.bounds().top());
+        });
+    }
 }

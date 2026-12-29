@@ -317,7 +317,6 @@ impl Workspace {
         match event {
             WorkflowEvent::ClearArtifact => {
                 proj.last_artifact = None;
-                proj.firmware_usage = None;
             }
             WorkflowEvent::Presets { names, selected } => {
                 proj.presets = names;
@@ -331,12 +330,8 @@ impl Workspace {
                 self.persist_target_prefs(target);
             }
             WorkflowEvent::BuiltArtifact { path, usage } => {
-                proj.last_artifact = Some(path);
-                if let Some(u) = usage {
-                    proj.firmware_usage = Some(u);
-                }
+                proj.last_artifact = Some(super::BuildArtifact { path, usage });
             }
-            WorkflowEvent::FirmwareUsage(usage) => proj.firmware_usage = Some(usage),
 
             _ => {}
         }

@@ -4,6 +4,7 @@ use crate::cube_cli::{ChipConnection, ChipInformation, CubeCLI, CubeProgrammer};
 use crate::error::{ErrorCode, FlashProgress, OchetosError, ResetState, Result, WriteState};
 use crate::firmware::FirmwareUsage;
 use crate::firmware_image::FirmwareImage;
+use crate::l10n;
 use crate::project::{FlashMethod, FlashOptions, ProjectConfiguration};
 use std::path::{Path, PathBuf};
 
@@ -83,7 +84,6 @@ pub enum WorkflowEvent {
         standalone: bool,
     },
     ChipRead(ChipConnection, Box<ChipInformation>),
-    FirmwareUsage(FirmwareUsage),
     WriteEnded,
     ApplicationStarted,
     FlashProgress(FlashProgress),
@@ -209,7 +209,10 @@ impl STM32Workflow {
                     address,
                     standalone,
                 });
-                self.flash(&file, address, &target, interaction, cancel, log)
+                cancel.check()?;
+                interaction.receive(WorkflowEvent::Stage(WorkflowStage::CheckingFirmware));
+                let image = FirmwareImage::from_file(&file, address)?;
+                self.flash_image(&image, &target, interaction, cancel, log)
                     .map(|()| WorkflowOutcome::Flashed)
             }
             WorkflowAction::ResetTarget
@@ -358,16 +361,50 @@ impl STM32Workflow {
         };
         interaction.receive(WorkflowEvent::Stage(WorkflowStage::Building(name.clone())));
         let elf = self.builder.build(&name, &selection, cancel, log)?;
+        cancel.check()?;
+        interaction.receive(WorkflowEvent::Stage(WorkflowStage::CheckingFirmware));
+        let image = if needs_programmer {
+            FirmwareImage::from_file(&elf, None)
+        } else {
+            FirmwareImage::from_build(&elf)
+        };
+        cancel.check()?;
+        let usage = match &image {
+            Ok(image) => {
+                let usage = image.usage();
+                let mut summary = usage.load_label();
+                for detail in [usage.ram_label(), usage.minimum_flash_label()]
+                    .into_iter()
+                    .flatten()
+                {
+                    summary.push_str(" · ");
+                    summary.push_str(&detail);
+                }
+                log(&format!("{summary}\n"));
+                Some(usage)
+            }
+            // An unsupported executable can still be a successful CMake build.
+            Err(error) if error.code() == ErrorCode::InvalidConfig => {
+                if !needs_programmer {
+                    log(&format!(
+                        "{} {error}\n",
+                        l10n::tr("firmware.usageUnavailable")
+                    ));
+                }
+                None
+            }
+            Err(error) => return Err(error.clone()),
+        };
         interaction.receive(WorkflowEvent::BuiltArtifact {
             path: elf.clone(),
-            usage: None,
+            usage,
         });
 
         cancel.check()?;
         let Some(ref target) = target else {
             return Ok(WorkflowOutcome::Built(elf));
         };
-        self.flash(&elf, None, target, interaction, cancel, log)?;
+        self.flash_image(&image?, target, interaction, cancel, log)?;
         Ok(WorkflowOutcome::Flashed)
     }
 
@@ -441,21 +478,6 @@ impl STM32Workflow {
         Ok((cube, info))
     }
 
-    fn flash(
-        &self,
-        file: &Path,
-        address: Option<u64>,
-        target: &FlashTarget,
-        interaction: &dyn WorkflowInteraction,
-        cancel: &CancelToken,
-        log: &ToolLog,
-    ) -> Result<()> {
-        cancel.check()?;
-        interaction.receive(WorkflowEvent::Stage(WorkflowStage::CheckingFirmware));
-        let image = FirmwareImage::from_file(file, address)?;
-        self.flash_image(&image, target, interaction, cancel, log)
-    }
-
     fn flash_image(
         &self,
         image: &FirmwareImage,
@@ -488,13 +510,6 @@ impl STM32Workflow {
             WriteState::Verified,
             ResetState::NotAttempted,
         )));
-        if let Some(capacity) = info.flash_bytes {
-            interaction.receive(WorkflowEvent::FirmwareUsage(FirmwareUsage {
-                flash_bytes: image.byte_count(),
-                flash_capacity: capacity,
-            }));
-        }
-
         cancel.check()?;
         match target.connection {
             ChipConnection::Swd(_) => {

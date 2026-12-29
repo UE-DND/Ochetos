@@ -11,7 +11,7 @@ use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{AnyElement, App, Entity, div, prelude::*, px};
-use ochetos_core::l10n;
+use ochetos_core::l10n::{self, byte_count};
 use ochetos_core::project::FlashMethod;
 use ochetos_core::stm32_workflow::WorkflowStage;
 use ochetos_core::updater::{UpdateAvailability, UpdateStatus};
@@ -234,12 +234,4 @@ pub fn render_status_bar(ws: &Workspace, owner: &Entity<Workspace>, cx: &App) ->
     }
 
     bar.into_any_element()
-}
-
-fn byte_count(bytes: usize) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.),
-        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.),
-    }
 }

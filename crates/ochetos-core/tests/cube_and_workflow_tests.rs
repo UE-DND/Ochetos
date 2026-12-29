@@ -7,6 +7,7 @@ use ochetos_core::command_runner::{CancelToken, noop_log};
 use ochetos_core::cube_cli::{
     ChipConnection, ChipInformation, CubeCLI, CubeProgrammer, OptionBytesInfo,
 };
+use ochetos_core::firmware::FirmwareUsage;
 use ochetos_core::hardware::STLinkProbe;
 use ochetos_core::project::{CMakeSettings, FlashMethod, FlashOptions, ProjectConfiguration};
 use ochetos_core::stm32_workflow::{
@@ -431,16 +432,41 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
         configure_fresh: false,
     };
 
+    // The fixture has a load segment but no section table. A build without
+    // hardware must still report the payload and leave RAM unknown.
+    let WorkflowOutcome::Built(path) = workflow
+        .execute(WorkflowAction::Build, &ctx, &interaction, &cancel, &log)
+        .unwrap()
+    else {
+        unreachable!("the selected executable should build without a probe")
+    };
+    let artifact = WorkflowEvent::BuiltArtifact {
+        path,
+        usage: Some(FirmwareUsage {
+            load_bytes: 64,
+            required_flash_bytes: Some(64),
+            ram_bytes: None,
+        }),
+    };
+    let build_events = events.take();
+    assert_eq!(build_events.last(), Some(&artifact));
+    assert!(
+        !build_events
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::ChipRead(..)))
+    );
+
     let outcome = workflow
         .execute(WorkflowAction::Run, &ctx, &interaction, &cancel, &log)
         .unwrap();
     assert_eq!(outcome, WorkflowOutcome::Flashed);
-    assert!(
-        events
-            .borrow()
-            .iter()
-            .any(|e| matches!(e, WorkflowEvent::BuiltArtifact { .. }))
-    );
+    let run_events = events.take();
+    let built = run_events.iter().position(|e| *e == artifact).unwrap();
+    let identified = run_events
+        .iter()
+        .position(|e| matches!(e, WorkflowEvent::ChipRead(..)))
+        .unwrap();
+    assert!(built < identified);
 
     // Mismatching ConfirmedTarget is rejected before EraseFlash executes
     let wrong_target = ConfirmedTarget {

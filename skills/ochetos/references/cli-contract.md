@@ -19,7 +19,7 @@ Intermediate lines omit `schemaVersion`; only terminal `event: "result"` include
 | `log` | `{text, stream?}` (`stream`: `stdout`\|`stderr` on `cube`/`exec`) |
 | `diagnostic` | `{path, line, column?, message}` (deduped, max 25; overflow in `result.data.omittedDiagnostics`) |
 | `presets` / `targets` | `{names, selected?}` |
-| `artifact` | `{path, flashBytes?, flashCapacity?}` |
+| `artifact` | `{path, flashBytes?, requiredFlashBytes?, loadBytes?, ramBytes?}` |
 | `chip` | `{connection, chip}` (once per target) |
 | `progress` | `{write, reset}` (`notStarted`\|`unknown`\|`verified`, `notAttempted`\|`unconfirmed`\|`confirmed`) |
 | `rx` | `{tsMs, data}` (coalesced by `\n` or ~50 ms / 1 KiB) |
@@ -35,6 +35,14 @@ A closed output pipe returns exit code 1 if the command otherwise succeeded. A c
 - `tools`: `{buildReady, programmerReady, buildIssue?, programmerIssue?, obsoleteCount?}` (`--verbose` adds bundle arrays).
 - `optionBytes`: `{rdpLevel, rdpValue?, entries?: [{name, value, description?}]}` (`--rdp-only` omits `entries`; `--verbose` adds `description`).
 - `serial`: `{port, rxBytes, txBytes?, lines, stopReason, output?, truncated?}` (64 KiB cap; `--max-bytes` overrides).
+
+### Firmware usage
+
+`project build --json` includes `data.usage` when Ochetos can read the executable image. In JSONL these measurements appear in the `artifact` event. Successful programming also reports `flashCapacity` in `data.usage` from the confirmed target.
+
+- `flashBytes` counts file-backed load bytes in the standard Flash window starting at `0x08000000`. For other address layouts, `loadBytes` gives the total payload instead.
+- `requiredFlashBytes` gives the minimum capacity from the Flash base through the last loaded byte. It appears when offsets or gaps make this larger than `flashBytes`.
+- `ramBytes` counts unique runtime addresses of allocated ELF sections in recognized SRAM and CCM ranges. This includes linked reservations. It is omitted when the section table or memory layout is unavailable. Initialized data can occupy both Flash and RAM.
 
 ## Exit Codes
 

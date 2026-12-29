@@ -102,7 +102,7 @@ pub fn render_toolbar(
             })),
     );
     let menu_ws = ws_entity.clone();
-    let last_artifact = project.last_artifact.clone();
+    let last_artifact = project.last_artifact.as_ref().map(|a| a.path.clone());
     actions = actions.child(
         ui::icon_button(
             "project-actions-btn",

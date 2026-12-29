@@ -479,6 +479,11 @@ pub fn project(
                         snap.selected_target.as_ref().map(|t| json!(t)),
                     );
                     data.insert("artifact".into(), json!(path.display().to_string()));
+                    if mode != OutputMode::Jsonl
+                        && let Some(usage) = snap.firmware_usage
+                    {
+                        data.insert("usage".into(), Value::Object(usage_fields(usage)));
+                    }
                     insert_diagnostics(&mut data, &snap, mode);
                     Ok((cmd, Value::Object(data)))
                 }
@@ -663,7 +668,14 @@ pub fn project(
                 build_snap.selected_target.as_ref().map(|t| json!(t)),
             );
             data.insert("artifact".into(), json!(elf.display().to_string()));
-            insert_flash_summary(&mut data, &connection, &confirmed.chip, &flash_snap, mode);
+            insert_flash_summary(
+                &mut data,
+                &connection,
+                &confirmed.chip,
+                &image,
+                &flash_snap,
+                mode,
+            );
             insert_diagnostics(&mut data, &build_snap, mode);
             insert_opt(&mut data, "serial", serial_data);
             Ok((cmd, Value::Object(data)))
@@ -820,7 +832,7 @@ pub fn flash(
             };
             let mut data = serde_json::Map::new();
             data.insert("file".into(), json!(file.display().to_string()));
-            insert_flash_summary(&mut data, &connection, &confirmed.chip, &snap, mode);
+            insert_flash_summary(&mut data, &connection, &confirmed.chip, &image, &snap, mode);
             insert_opt(&mut data, "serial", serial_data);
             Ok((cmd, Value::Object(data)))
         }
@@ -1454,10 +1466,29 @@ fn attach_snap_tail(failure: CommandFailure, snap: &WorkflowCapture) -> CommandF
     failure.with_data(Value::Object(obj))
 }
 
+fn usage_fields(usage: FirmwareUsage) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if let Some(required) = usage.required_flash_bytes {
+        fields.insert("flashBytes".into(), json!(usage.load_bytes));
+        if required != usage.load_bytes {
+            fields.insert("requiredFlashBytes".into(), json!(required));
+        }
+    } else {
+        fields.insert("loadBytes".into(), json!(usage.load_bytes));
+    }
+    insert_opt(
+        &mut fields,
+        "ramBytes",
+        usage.ram_bytes.map(|bytes| json!(bytes)),
+    );
+    fields
+}
+
 fn insert_flash_summary(
     data: &mut serde_json::Map<String, Value>,
     connection: &ChipConnection,
     chip: &ChipInformation,
+    image: &FirmwareImage,
     snap: &WorkflowCapture,
     mode: OutputMode,
 ) {
@@ -1473,14 +1504,10 @@ fn insert_flash_summary(
             snap.progress.map(flash_progress_json),
         );
     }
-    if let Some(usage) = snap.firmware_usage {
-        data.insert(
-            "usage".into(),
-            json!({
-                "flashBytes": usage.flash_bytes,
-                "flashCapacity": usage.flash_capacity,
-            }),
-        );
+    if let Some(capacity) = chip.flash_bytes {
+        let mut usage = usage_fields(image.usage());
+        usage.insert("flashCapacity".into(), json!(capacity));
+        data.insert("usage".into(), Value::Object(usage));
     }
     if snap.application_started {
         data.insert("applicationStarted".into(), json!(true));
@@ -1593,12 +1620,9 @@ impl WorkflowInteraction for CliInteraction {
                 emit_event(self.mode, "targets", Value::Object(payload));
             }
             WorkflowEvent::BuiltArtifact { path, usage } => {
-                let mut payload = serde_json::Map::new();
+                snap.firmware_usage = usage;
+                let mut payload = usage.map_or_default(usage_fields);
                 payload.insert("path".into(), json!(path.display().to_string()));
-                if let Some(u) = usage {
-                    payload.insert("flashBytes".into(), json!(u.flash_bytes));
-                    payload.insert("flashCapacity".into(), json!(u.flash_capacity));
-                }
                 emit_event(self.mode, "artifact", Value::Object(payload));
             }
             WorkflowEvent::ChipRead(conn, chip) => {
@@ -1624,9 +1648,6 @@ impl WorkflowInteraction for CliInteraction {
             WorkflowEvent::FlashProgress(progress) => {
                 snap.progress = Some(progress);
                 emit_event(self.mode, "progress", flash_progress_json(progress));
-            }
-            WorkflowEvent::FirmwareUsage(usage) => {
-                snap.firmware_usage = Some(usage);
             }
             WorkflowEvent::ApplicationStarted => {
                 snap.application_started = true;
@@ -1862,6 +1883,21 @@ fn sorted_entries(map: &HashMap<String, String>) -> Vec<(&String, &String)> {
 mod tests {
     use super::*;
     use ochetos_core::cube_cli::{OptionByteEntry, OptionBytesInfo, RdpLevel};
+
+    #[test]
+    fn offline_usage_distinguishes_payload_from_capacity_and_unknown_ram() {
+        for (address, expected) in [
+            (0x0800_0000, json!({"flashBytes": 4})),
+            (
+                0x0800_4000,
+                json!({"flashBytes": 4, "requiredFlashBytes": 16_388}),
+            ),
+            (0x2000_0000, json!({"loadBytes": 4})),
+        ] {
+            let image = FirmwareImage::from_bytes(b"abcd", "bin", Some(address)).unwrap();
+            assert_eq!(Value::Object(usage_fields(image.usage())), expected);
+        }
+    }
 
     #[test]
     fn diagnostics_filter_secondary_strip_prefix_dedup_and_cap() {

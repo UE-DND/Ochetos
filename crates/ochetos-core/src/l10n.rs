@@ -142,6 +142,16 @@ pub fn tr_args_with_lang(key: &str, args: &[&str], lang: AppLanguage) -> String 
     text
 }
 
+/// Formats a byte count in binary units for the workbench and CLI.
+#[must_use]
+pub fn byte_count(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.),
+        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.),
+    }
+}
+
 /// Translates a plural key (`key.one` / `key.other`) for `count` and replaces `{0}`.
 #[must_use]
 pub fn tr_plural(key: &str, count: usize) -> String {

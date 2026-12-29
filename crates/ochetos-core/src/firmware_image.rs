@@ -1,6 +1,6 @@
 use crate::arm_elf32;
 use crate::error::{ErrorCode, OchetosError, Result};
-use crate::firmware::FirmwareSection;
+use crate::firmware::{FirmwareSection, FirmwareUsage};
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
@@ -32,6 +32,40 @@ impl Segment {
     }
 }
 
+// Only classify conventional STM32 addresses offline. The programming workflow
+// always validates the actual load ranges against the identified chip.
+const fn standard_flash(start: u64, end: u64) -> bool {
+    start >= FirmwareImage::STANDARD_FLASH_START && end <= 0x0C00_0000
+}
+
+fn static_ram_bytes(sections: &[FirmwareSection]) -> Option<usize> {
+    let mut ranges = Vec::new();
+    for section in sections {
+        let start = section.address;
+        let end = start + section.bytes as u64;
+        if standard_flash(start, end) {
+            continue;
+        }
+        // Use the same SRAM and CCM regions as the vector-table check. An
+        // unfamiliar mapping could contain RAM, so avoid a misleading subtotal.
+        if !(start >= 0x2000_0000 && end <= 0x4000_0000
+            || start >= 0x1000_0000 && end <= 0x1008_0000)
+        {
+            return None;
+        }
+        ranges.push((start, end));
+    }
+    // Linker overlays can share runtime addresses. Count their union once.
+    ranges.sort_unstable();
+    let mut total = 0;
+    let mut covered = 0;
+    for (start, end) in ranges {
+        total += end.saturating_sub(start.max(covered));
+        covered = covered.max(end);
+    }
+    usize::try_from(total).ok()
+}
+
 impl FirmwareImage {
     pub const STANDARD_FLASH_START: u64 = 0x0800_0000;
 
@@ -53,6 +87,19 @@ impl FirmwareImage {
 
     /// Loads and parses a firmware file (`.elf`, `.axf`, `.out`, `.hex`, or `.bin`).
     pub fn from_file(path: &Path, binary_address: Option<u64>) -> Result<Self> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        Self::from_bytes(&Self::read_file(path)?, ext, binary_address)
+    }
+
+    /// `CMake` executable targets can have a custom suffix or none at all.
+    pub(crate) fn from_build(path: &Path) -> Result<Self> {
+        Self::from_bytes(&Self::read_file(path)?, "elf", None)
+    }
+
+    fn read_file(path: &Path) -> Result<Vec<u8>> {
         let invalid = || OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile");
         let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => invalid(),
@@ -69,11 +116,7 @@ impl FirmwareImage {
         if data.len() as u64 != meta.len() {
             return Err(invalid());
         }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        Self::from_bytes(&data, ext, binary_address)
+        Ok(data)
     }
 
     /// Parses firmware bytes for the given `format` extension.
@@ -169,6 +212,27 @@ impl FirmwareImage {
     #[must_use]
     pub fn byte_count(&self) -> usize {
         self.segments.iter().map(|s| s.bytes.len()).sum()
+    }
+
+    /// Reports load bytes by physical address and static RAM by runtime address.
+    /// A RAM initializer stored in Flash contributes to both measurements.
+    #[must_use]
+    pub fn usage(&self) -> FirmwareUsage {
+        let required_flash_bytes = match (self.segments.first(), self.segments.last()) {
+            (Some(first), Some(last)) if standard_flash(first.address, last.range().end) => {
+                usize::try_from(last.range().end - Self::STANDARD_FLASH_START).ok()
+            }
+            _ => None,
+        };
+        FirmwareUsage {
+            load_bytes: self.byte_count(),
+            required_flash_bytes,
+            ram_bytes: self
+                .sections
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(static_ram_bytes),
+        }
     }
 
     #[must_use]
@@ -468,6 +532,60 @@ pub(crate) mod test_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_separates_sparse_flash_initializers_from_runtime_allocations() {
+        let mut elf = test_helpers::make_test_elf(0x2000_c000, 0x0800_000d);
+        // Place four bytes of initialized data in Flash after a gap.
+        elf[44..46].copy_from_slice(&2u16.to_le_bytes());
+        for (i, word) in [1u32, 0x110, 0x2000_0000, 0x0800_4000, 4, 36, 6, 4]
+            .into_iter()
+            .enumerate()
+        {
+            let offset = 84 + i * 4;
+            elf[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        elf.extend_from_slice(b"init");
+        let table = elf.len();
+        let names = b"\0.text\0.data\0.bss\0.ccmram\0.debug\0";
+        let headers = [
+            // sh_name, type, flags, runtime address, file offset, size
+            [0u32; 6],
+            [1, 1, 6, 0x0800_0000, 0x100, 16],
+            [7, 1, 3, 0x2000_0000, 0x110, 4],
+            [13, 8, 3, 0x2000_0004, 0, 32],
+            [18, 8, 3, 0x1000_0000, 0, 64],
+            [26, 1, 0, 0, 0, 16],
+            [0, 3, 0, 0, table as u32 + 7 * 40, names.len() as u32],
+        ];
+        elf[32..36].copy_from_slice(&(table as u32).to_le_bytes());
+        elf[46..52].copy_from_slice(&[40, 0, 7, 0, 6, 0]);
+        for header in headers {
+            elf.extend(header.into_iter().flat_map(u32::to_le_bytes));
+            elf.extend([0; 16]);
+        }
+        elf.extend(names);
+        let usage = |bytes: &[u8]| {
+            FirmwareImage::from_bytes(bytes, "elf", None)
+                .unwrap()
+                .usage()
+        };
+        assert_eq!(
+            usage(&elf),
+            FirmwareUsage {
+                load_bytes: 20,
+                required_flash_bytes: Some(0x4004),
+                ram_bytes: Some(100),
+            }
+        );
+
+        // The same RAM addresses can be shared by linker overlays.
+        let addr = table + 4 * 40 + 12;
+        elf[addr..addr + 4].copy_from_slice(&0x2000_0010u32.to_le_bytes());
+        assert_eq!(usage(&elf).ram_bytes, Some(80));
+        elf[addr..addr + 4].copy_from_slice(&0x6000_0000u32.to_le_bytes());
+        assert_eq!(usage(&elf).ram_bytes, None);
+    }
 
     #[test]
     fn parses_elf_validates_vector_table_and_roundtrips_intel_hex() {

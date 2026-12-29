@@ -183,8 +183,15 @@ pub struct ProjectState {
     pub needs_discovery: bool,
     pub presets: Vec<String>,
     pub targets: Vec<String>,
-    pub last_artifact: Option<PathBuf>,
-    pub firmware_usage: Option<FirmwareUsage>,
+    pub last_artifact: Option<BuildArtifact>,
+}
+
+/// The measurements belong to this build, independent of subsequent file flashes.
+pub struct BuildArtifact {
+    /// Executable produced by the selected `CMake` target.
+    pub path: PathBuf,
+    /// Absent if the executable format is unsupported.
+    pub usage: Option<FirmwareUsage>,
 }
 
 /// Per-owner settings, output and interaction state.
@@ -210,7 +217,6 @@ impl ProjectState {
             presets: Vec::new(),
             targets: Vec::new(),
             last_artifact: None,
-            firmware_usage: None,
         }
     }
 }
@@ -547,7 +553,6 @@ impl Workspace {
                     || previous.build_type != next.build_type;
                 if let Some(project) = self.project_mut(pid) {
                     project.last_artifact = None;
-                    project.firmware_usage = None;
                     if reset_targets {
                         project.targets.clear();
                     }
@@ -705,7 +710,6 @@ impl Workspace {
         let path = p.entry.path.clone();
         // A cancelled or failed clean can already have removed the last ELF.
         p.last_artifact = None;
-        p.firmware_usage = None;
         let (task_id, cancel) = self.start_task(l10n::tr("action.cleanProjectCache"), None, false);
         self.spawn_thread(
             move || CMakeBuild::default().clean_cache(&path, &cancel),
@@ -736,7 +740,6 @@ impl Workspace {
         }
         for project in &mut self.projects {
             project.last_artifact = None;
-            project.firmware_usage = None;
         }
         let (task_id, cancel) = self.start_task(l10n::tr("settings.buildCache.title"), None, false);
         self.spawn_thread(
@@ -1104,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn option_bytes_rdp_protection_and_firmware_usage_summary_format_cleanly() {
+    fn rdp_level_two_marks_option_bytes_as_read_protected() {
         let protected = OptionBytesInfo {
             rdp_value: Some("0xCC".into()),
             rdp_level: ochetos_core::cube_cli::RdpLevel::Level2,
@@ -1116,13 +1119,6 @@ mod tests {
             }],
         };
         assert!(protected.is_read_protected());
-
-        let usage = FirmwareUsage {
-            flash_bytes: 32 * 1024,
-            flash_capacity: 128 * 1024,
-        };
-        assert_eq!(usage.flash_bytes, 32 * 1024);
-        assert!((usage.utilization() - 0.25).abs() < 0.001);
     }
 
     #[gpui_kit::test]
