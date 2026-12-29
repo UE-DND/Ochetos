@@ -129,7 +129,7 @@ impl Workspace {
         };
         let settings = state.prefs.configuration.serial.clone();
         // A duplicate at the start is ambiguous even if only one remains after unplugging.
-        let identity = device
+        let mut identity = device
             .usb_identity
             .clone()
             .filter(|id| matches!(matching_port(&self.serial_devices, id), Ok(Some(_))));
@@ -140,10 +140,22 @@ impl Workspace {
         let Some(proj) = self.monitor_mut(target) else {
             return Ok(());
         };
+        let reconnecting = proj.session.reconnecting.is_some();
         proj.session.connect(
             session,
             device,
             &settings,
+            |devices| {
+                if let Some(id) = &identity
+                    && let Err(err) = matching_port(devices, id)
+                {
+                    if reconnecting {
+                        return Err(err);
+                    }
+                    identity = None;
+                }
+                Ok(())
+            },
             move || {
                 tx_rx.post(move |w, _| {
                     let Some(format) = w.target(target).map(|s| s.prefs.receive_format) else {
@@ -207,7 +219,7 @@ impl Workspace {
         self.schedule_retry(target, cx);
     }
 
-    fn schedule_retry(&mut self, target: Target, cx: &Context<'_, Self>) {
+    pub(super) fn schedule_retry(&mut self, target: Target, cx: &Context<'_, Self>) {
         if let Some(wait) = self
             .monitor_mut(target)
             .and_then(|m| m.session.reconnecting.as_mut())
@@ -221,8 +233,9 @@ impl Workspace {
                         .and_then(|m| m.session.reconnecting.as_mut())
                     {
                         wait.retry = None;
-                        w.retry_monitor(target, cx);
-                        cx.notify();
+                        // A replug may have changed the attachment ID or port name
+                        // since the last notification. Never retry a cached path.
+                        w.refresh_hardware(cx);
                     }
                 });
             }));
@@ -406,7 +419,8 @@ mod tests {
         store.data_mut().auto_check_updates = false;
         let ws = cx.new(|cx| Workspace::initialize(store, cx));
         let owner = Target::Serial;
-        let device = port("COM5", "A", 0);
+        let serial = Uuid::new_v4().to_string();
+        let device = port("COM5", &serial, 0);
         let disconnect = |w: &mut Workspace, cx: &Context<'_, Workspace>| {
             let session = Uuid::new_v4();
             w.serial.monitor.session.connection_id = Some(session);
@@ -449,7 +463,7 @@ mod tests {
             w.toggle_serial_monitor(owner, cx);
             assert!(!w.serial.monitor.session.is_listening());
             w.active_task = None;
-            w.serial_devices.push(port("COM6", "A", 0));
+            w.serial_devices.push(port("COM6", &serial, 0));
         });
         cx.background_executor.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
@@ -466,7 +480,23 @@ mod tests {
                 w.serial.monitor.output.buffer.lines().last().unwrap().text,
                 l10n::tr("serial.reconnectManually")
             );
+            // A delayed retry must rescan instead of acting on stale duplicates.
             disconnect(w, cx);
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        ws.update(cx, |w, cx| {
+            let wait = w.serial.monitor.session.reconnecting.as_ref().unwrap();
+            assert!(wait.retry.is_none());
+            assert_eq!(
+                matching_port(&w.serial_devices, &wait.identity).unwrap(),
+                None
+            );
+            assert_eq!(
+                w.serial.state.prefs.selected_monitor_port.as_deref(),
+                Some("COM3")
+            );
             w.update_target_prefs(owner, cx, |s| s.prefs.auto_reconnect = false);
             assert!(!w.serial.monitor.session.is_listening());
             assert!(

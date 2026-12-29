@@ -102,6 +102,7 @@ impl SerialMonitorSession {
         id: Uuid,
         device: &SerialDevice,
         settings: &SerialSettings,
+        check: impl FnOnce(&[SerialDevice]) -> Result<()>,
         on_rx: impl Fn() + Send + Sync + 'static,
         on_disconnect: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<()> {
@@ -114,9 +115,10 @@ impl SerialMonitorSession {
         }
         let started = self.started;
         let pending = self.pending.clone();
-        let conn = SerialConnection::open(
+        let conn = SerialConnection::open_checked(
             device.clone(),
             settings,
+            check,
             move |bytes| {
                 let millis = started.elapsed().as_millis();
                 let wake = pending

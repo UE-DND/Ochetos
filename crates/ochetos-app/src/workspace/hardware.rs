@@ -21,9 +21,22 @@ impl Workspace {
         // erase a manual selection or look like an unplug event.
         if let Err(err) = self.read_inventory() {
             self.set_banner(theme::CalloutKind::Danger, err.to_string());
+            // A failed arrival scan must not leave interrupted sessions asleep.
+            let owners: Vec<_> = self
+                .projects
+                .iter()
+                .map(|p| Target::Project(p.entry.id))
+                .collect();
+            for owner in owners.into_iter().chain([Target::Serial]) {
+                self.schedule_retry(owner, cx);
+            }
+            cx.notify();
             return;
         }
+        self.reconcile_hardware(cx);
+    }
 
+    fn reconcile_hardware(&mut self, cx: &mut Context<'_, Self>) {
         let mut active_ids: HashSet<u64> = self.probes.iter().map(|p| p.id).collect();
         active_ids.extend(self.dfu_devices.iter().map(|d| d.id));
         self.chip_readings.retain_connections(&active_ids);

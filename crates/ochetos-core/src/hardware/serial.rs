@@ -28,8 +28,22 @@ impl SerialConnection {
         receive: impl Fn(&[u8]) + Send + Sync + 'static,
         disconnected: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::open_checked(device, settings, |_| Ok(()), receive, disconnected)
+    }
+
+    /// Checks the current inventory immediately before opening the selected port.
+    /// A reconnect can reject newly ambiguous devices before changing port settings.
+    pub fn open_checked(
+        device: SerialDevice,
+        settings: &SerialSettings,
+        check: impl FnOnce(&[SerialDevice]) -> Result<()>,
+        receive: impl Fn(&[u8]) + Send + Sync + 'static,
+        disconnected: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<Self> {
         settings.validate()?;
-        if !DeviceDiscovery::serial()?.iter().any(|d| d == &device) {
+        let devices = DeviceDiscovery::serial()?;
+        check(&devices)?;
+        if !devices.contains(&device) {
             return Err(OchetosError::coded(
                 ErrorCode::DeviceNotFound,
                 "core.hardware.serialDisconnected",
