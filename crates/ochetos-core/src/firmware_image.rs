@@ -91,13 +91,22 @@ impl FirmwareImage {
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        Self::from_bytes(&Self::read_file(path)?, ext, binary_address)
+        let data = Self::read_file(path, || {
+            OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile")
+        })?;
+        Self::from_bytes(&data, ext, binary_address)
     }
 
     /// Reads a `CMake` executable. ELF targets can have any suffix, including none.
     /// Converted HEX and raw BIN outputs retain their normal address requirements.
     pub fn from_build(path: &Path, binary_address: Option<u64>) -> Result<Self> {
-        let data = Self::read_file(path)?;
+        let data = Self::read_file(path, || {
+            OchetosError::coded_args(
+                ErrorCode::Io,
+                "core.image.buildUnavailable",
+                &[&path.display().to_string()],
+            )
+        })?;
         let format = if data.starts_with(b"\x7fELF") {
             "elf"
         } else {
@@ -106,14 +115,19 @@ impl FirmwareImage {
         Self::from_bytes(&data, format, binary_address)
     }
 
-    fn read_file(path: &Path) -> Result<Vec<u8>> {
-        let invalid = || OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile");
+    fn read_file(path: &Path, unavailable: impl Fn() -> OchetosError) -> Result<Vec<u8>> {
         let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => invalid(),
+            std::io::ErrorKind::NotFound => unavailable(),
             _ => err.into(),
         })?;
-        if !meta.is_file() || !(1..=MAX_FIRMWARE_FILE_BYTES).contains(&meta.len()) {
-            return Err(invalid());
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(unavailable());
+        }
+        if meta.len() > MAX_FIRMWARE_FILE_BYTES {
+            return Err(OchetosError::coded(
+                ErrorCode::InvalidConfig,
+                "core.image.invalidFile",
+            ));
         }
         // A concurrent rebuild can change the file between metadata and EOF.
         let mut data = Vec::with_capacity(meta.len() as usize);
@@ -121,7 +135,7 @@ impl FirmwareImage {
             .take(meta.len() + 1)
             .read_to_end(&mut data)?;
         if data.len() as u64 != meta.len() {
-            return Err(invalid());
+            return Err(unavailable());
         }
         Ok(data)
     }

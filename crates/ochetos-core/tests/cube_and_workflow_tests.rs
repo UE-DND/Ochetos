@@ -12,7 +12,7 @@ use ochetos_core::hardware::STLinkProbe;
 use ochetos_core::project::{CMakeSettings, FlashMethod, FlashOptions, ProjectConfiguration};
 use ochetos_core::stm32_workflow::{
     ConfirmedTarget, STM32Workflow, WorkflowAction, WorkflowContext, WorkflowEvent,
-    WorkflowInteraction, WorkflowOutcome,
+    WorkflowInteraction, WorkflowOutcome, WorkflowStage,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -61,6 +61,7 @@ fn test_programmer(cli: CubeCLI) -> CubeProgrammer {
 }
 
 struct MockInteraction {
+    remove_before_analysis: Option<PathBuf>,
     probe: STLinkProbe,
     events: Rc<RefCell<Vec<WorkflowEvent>>>,
 }
@@ -84,6 +85,11 @@ impl WorkflowInteraction for MockInteraction {
     }
 
     fn receive(&self, event: WorkflowEvent) {
+        if matches!(event, WorkflowEvent::Stage(WorkflowStage::CheckingFirmware))
+            && let Some(path) = &self.remove_before_analysis
+        {
+            fs::remove_file(path).unwrap();
+        }
         self.events.borrow_mut().push(event);
     }
 }
@@ -409,6 +415,7 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
     let log = noop_log();
     let events = Rc::new(RefCell::new(Vec::new()));
     let interaction = MockInteraction {
+        remove_before_analysis: None,
         probe: probe.clone(),
         events: events.clone(),
     };
@@ -544,7 +551,7 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
         workflow
             .execute(
                 WorkflowAction::Flash {
-                    file: path,
+                    file: path.clone(),
                     address: None,
                     standalone: false,
                 },
@@ -630,4 +637,19 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
         )
         .unwrap();
     assert_eq!(flashed_bin, WorkflowOutcome::Flashed);
+
+    // A parallel cache clean can remove the executable after CMake exits.
+    events.borrow_mut().clear();
+    let interrupted = MockInteraction {
+        remove_before_analysis: Some(path),
+        ..interaction
+    };
+    let error = workflow
+        .execute(WorkflowAction::Build, &ctx, &interrupted, &cancel, &log)
+        .unwrap_err();
+    assert_eq!(error.code(), ochetos_core::error::ErrorCode::Io);
+    assert_eq!(
+        events.borrow().last(),
+        Some(&WorkflowEvent::Stage(WorkflowStage::CheckingFirmware))
+    );
 }

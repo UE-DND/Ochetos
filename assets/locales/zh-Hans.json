@@ -199,6 +199,7 @@
   "core.hardware.serialSendFailed": "向 {0} 发送数据未完成，部分字节可能已发出。",
   "core.hardware.usbEnumeration": "无法枚举 USB 设备。{0}",
   "core.image.addressOutOfFlash": "固件地址 {0} 超出目标内部 Flash {1}。",
+  "core.image.buildUnavailable": "无法读取构建产物“{0}”。请重新构建项目。",
   "core.image.flatBinarySpanTooLarge": "固件地址跨度超过 64 MiB，无法导出为连续 BIN 文件。",
   "core.image.invalidARMELF": "请选择有效的 32 位 ARM 可执行 ELF。",
   "core.image.invalidFile": "请选择不超过 64 MiB 的有效固件文件。",

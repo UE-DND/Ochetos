@@ -199,6 +199,7 @@
   "core.hardware.serialSendFailed": "Could not finish sending to {0}. Some bytes may have been sent.",
   "core.hardware.usbEnumeration": "Could not enumerate USB devices. {0}",
   "core.image.addressOutOfFlash": "Firmware address range {0} exceeds target internal Flash {1}.",
+  "core.image.buildUnavailable": "Can’t read the build output at “{0}”. Build the project again.",
   "core.image.flatBinarySpanTooLarge": "Firmware spans more than 64 MiB and cannot be exported as a flat binary.",
   "core.image.invalidARMELF": "Select a valid 32-bit ARM executable ELF.",
   "core.image.invalidFile": "Select a non-empty firmware file up to 64 MiB.",
