@@ -38,6 +38,7 @@ pub struct ProjectPreferences {
     pub configuration: ProjectConfiguration,
     pub selected_monitor_port: Option<String>,
     pub auto_reconnect: bool,
+    pub show_timestamps: bool,
     pub receive_format: SerialFormat,
     pub send_format: SerialFormat,
     pub line_ending: Option<SerialLineEnding>,

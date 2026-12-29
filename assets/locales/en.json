@@ -383,6 +383,7 @@
   "serial.send": "Send",
   "serial.sendFormat": "Send Format",
   "serial.sendFormatLabel": "TX",
+  "serial.showTimestamps": "Show Relative Timestamps",
   "serial.snippets.delete": "Delete “{0}”",
   "serial.snippets.encoding": "{0} · {1}",
   "serial.snippets.empty": "Enter a serial command, then save it as a quick command.",

@@ -24,16 +24,31 @@ pub(super) fn matching_port<'a>(
     Ok(first)
 }
 
+fn timestamp(millis: u128) -> String {
+    let hours = millis / 3_600_000;
+    let minutes = millis / 60_000 % 60;
+    let seconds = millis / 1_000 % 60;
+    let fraction = millis % 1_000;
+    format!("+{hours:02}:{minutes:02}:{seconds:02}.{fraction:03}")
+}
+
 impl MonitorState {
+    fn log(&mut self, text: &str, kind: LineKind) {
+        let stamp = timestamp(self.session.started.elapsed().as_millis());
+        self.output.append_entry(text, kind, Some(&stamp));
+    }
+
     pub(super) fn drain_rx(&mut self, format: SerialFormat) {
-        let (text, gap) = self.session.drain(format);
-        self.output.append_text(&text, gap);
+        self.session.drain(format, |text, gap, millis| {
+            self.output.append_text(text, gap, Some(&timestamp(millis)));
+        });
     }
 
     pub(super) fn finish_stream(&mut self) {
         let tail = self.session.finish_decoding();
         if !tail.is_empty() {
-            self.output.append_stream(&tail);
+            let stamp = timestamp(self.session.started.elapsed().as_millis());
+            self.output.append_text(&tail, false, Some(&stamp));
         }
         self.output.finish_stream();
     }
@@ -74,8 +89,7 @@ impl Workspace {
             && proj.session.is_listening()
         {
             proj.disconnect(format);
-            proj.output
-                .append_direct(&l10n::tr("status.serialStopped"), LineKind::Info);
+            proj.log(&l10n::tr("status.serialStopped"), LineKind::Info);
             cx.notify();
             return;
         }
@@ -149,7 +163,7 @@ impl Workspace {
             },
         )?;
         proj.session.unique_identity = identity;
-        proj.output.append_direct(
+        proj.log(
             &l10n::tr_args("status.serialListening", &[&device.label]),
             LineKind::Success,
         );
@@ -174,19 +188,15 @@ impl Workspace {
         };
         let identity = monitor.session.unique_identity.take();
         monitor.disconnect(format);
-        monitor.output.append_direct(reason, LineKind::Warning);
+        monitor.log(reason, LineKind::Warning);
         if !reconnect {
             return;
         }
         let Some(identity) = identity else {
-            monitor
-                .output
-                .append_direct(&l10n::tr("serial.reconnectManually"), LineKind::Warning);
+            monitor.log(&l10n::tr("serial.reconnectManually"), LineKind::Warning);
             return;
         };
-        monitor
-            .output
-            .append_direct(&l10n::tr("serial.waiting"), LineKind::Info);
+        monitor.log(&l10n::tr("serial.waiting"), LineKind::Info);
         monitor.session.reconnecting = Some(Reconnect {
             identity,
             label,
@@ -254,18 +264,14 @@ impl Workspace {
                     && !wait.busy
                 {
                     wait.busy = true;
-                    monitor
-                        .output
-                        .append_direct(&err.to_string(), LineKind::Warning);
+                    monitor.log(&err.to_string(), LineKind::Warning);
                 }
                 self.schedule_retry(target, cx);
             }
             Err(err) => {
                 if let Some(monitor) = self.monitor_mut(target) {
                     monitor.session.reconnecting = None;
-                    monitor
-                        .output
-                        .append_direct(&err.to_string(), LineKind::Error);
+                    monitor.log(&err.to_string(), LineKind::Error);
                 }
             }
         }
@@ -287,9 +293,10 @@ impl Workspace {
         };
         let (session, port) = proj.session.begin_send()?;
         cx.notify();
+        let started = proj.session.started;
         let write = cx.background_executor().spawn(async move {
             port.send(&encoded)?;
-            Result::Ok(encoded)
+            Result::Ok((encoded, started.elapsed().as_millis()))
         });
         Some(cx.spawn(async move |this, cx| {
             let result = write.await;
@@ -300,10 +307,13 @@ impl Workspace {
                 proj.session.sending = false;
                 cx.notify();
                 match result {
-                    Ok(bytes) => {
+                    Ok((bytes, millis)) => {
                         proj.session.record_sent(bytes.len());
-                        proj.output
-                            .append_direct(&command.echo_text(&bytes), LineKind::Tx);
+                        proj.output.append_entry(
+                            &command.echo_text(&bytes),
+                            LineKind::Tx,
+                            Some(&timestamp(millis)),
+                        );
                         true
                     }
                     Err(e) => {
@@ -471,7 +481,7 @@ mod tests {
 
     #[test]
     fn format_changes_separate_rows_and_reset_incomplete_utf8_ansi_and_hex() {
-        let mut monitor = MonitorState::new();
+        let mut monitor = MonitorState::new(false);
         for (format, bytes) in [
             (SerialFormat::Text, &b"first\xe4"[..]),
             (SerialFormat::Hex, &[0xab]),

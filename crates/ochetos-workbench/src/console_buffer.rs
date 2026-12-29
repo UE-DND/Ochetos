@@ -146,6 +146,9 @@ pub struct ConsoleBuffer {
     evicted_history: bool,
     rows: VecDeque<ConsoleLine>,
     transcript: String,
+    // Export retains more than the visible rows. Keep both bounded variants so
+    // changing the display option also applies to history and unclipped lines.
+    timed_transcript: Option<String>,
 }
 
 impl ConsoleBuffer {
@@ -162,13 +165,20 @@ impl ConsoleBuffer {
             evicted_history: false,
             rows: VecDeque::new(),
             transcript: String::new(),
+            timed_transcript: None,
         }
     }
 
-    /// Full bounded export transcript.
+    /// Bounded export transcript without timestamps.
     #[must_use]
     pub fn transcript(&self) -> &str {
         &self.transcript
+    }
+
+    /// Bounded export transcript with timestamps on all recorded rows.
+    #[must_use]
+    pub fn timestamped_transcript(&self) -> &str {
+        self.timed_transcript.as_deref().unwrap_or(&self.transcript)
     }
 
     /// Visible lines, prepending a synthetic ellipsis gap row if older lines were evicted.
@@ -213,6 +223,7 @@ impl ConsoleBuffer {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.transcript.clear();
+        self.timed_transcript = None;
         self.history_bytes = 0;
         self.longest_row = None;
         self.evicted_history = false;
@@ -223,39 +234,21 @@ impl ConsoleBuffer {
     /// Seals a partial row before a new stream, without adding a blank row.
     pub fn finish_line(&mut self) {
         if self.continues_line {
-            self.append_transcript("\n", false);
+            self.record(None, "", "", true);
             self.continues_line = false;
         }
         self.previous_carriage_return = false;
     }
 
     /// Appends streaming text, preserving partial lines across chunks.
-    pub fn append(
-        &mut self,
-        text: &str,
-        timestamp: Option<&str>,
-        show_timestamp: bool,
-        has_gap: bool,
-        style: AnsiStyle,
-    ) {
+    pub fn append(&mut self, text: &str, timestamp: Option<&str>, has_gap: bool, style: AnsiStyle) {
         if text.is_empty() && !has_gap {
             return;
         }
-        let mut raw = String::new();
-        let mut clipped_raw = false;
-        let stamp = timestamp
-            .filter(|_| show_timestamp)
-            .map_or_default(|ts| format!("{ts}  "));
-
         if has_gap {
-            if self.continues_line {
-                raw.push('\n');
-            }
-            self.continues_line = false;
-            self.previous_carriage_return = false;
+            self.finish_line();
+            self.record(None, "", GAP_MARKER, true);
             self.append_part(GAP_MARKER, true, None, AnsiStyle::PLAIN);
-            raw.push_str(GAP_MARKER);
-            raw.push('\n');
         }
 
         let mut input = text;
@@ -274,52 +267,23 @@ impl ConsoleBuffer {
         };
         let normalized = input.replace("\r\n", "\n").replace('\r', cr_replacement);
 
-        let mut remaining = normalized.as_str();
-        while let Some(newline_idx) = remaining.find('\n') {
-            if !self.continues_line {
-                raw.push_str(&stamp);
-            }
-            let part = &remaining[..newline_idx];
-            raw.push_str(part);
-            raw.push('\n');
-            self.append_part(part, true, timestamp, style);
-            if raw.len() > CONSOLE_CAPACITY {
-                raw = utf8_tail(&raw, CONSOLE_CAPACITY - 4096).to_string();
-                clipped_raw = true;
-            }
-            remaining = &remaining[newline_idx + 1..];
+        for fragment in normalized.split_inclusive('\n') {
+            let part = fragment.trim_suffix('\n');
+            let ends_line = part.len() != fragment.len();
+            let stamp = if self.continues_line { None } else { timestamp };
+            self.record(stamp, "", part, ends_line);
+            self.append_part(part, ends_line, timestamp, style);
         }
-        if !remaining.is_empty() {
-            if !self.continues_line {
-                raw.push_str(&stamp);
-            }
-            raw.push_str(remaining);
-            self.append_part(remaining, false, timestamp, style);
-        }
-        self.append_transcript(&raw, clipped_raw);
     }
 
     /// Appends a standalone complete entry (such as a local TX echo or connection notice) on its
     /// own line without merging into any preceding unterminated stream fragment.
-    pub fn append_entry(
-        &mut self,
-        text: &str,
-        kind: LineKind,
-        timestamp: Option<&str>,
-        show_timestamp: bool,
-    ) {
+    pub fn append_entry(&mut self, text: &str, kind: LineKind, timestamp: Option<&str>) {
         self.finish_line();
-        let mut raw = String::new();
-        let stamp = timestamp
-            .filter(|_| show_timestamp)
-            .map_or_default(|ts| format!("{ts}  "));
         let prefix = if kind == LineKind::Tx { "TX  " } else { "" };
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         for part in normalized.trim_suffix('\n').split('\n') {
-            raw.push_str(&stamp);
-            raw.push_str(prefix);
-            raw.push_str(part);
-            raw.push('\n');
+            self.record(timestamp, prefix, part, true);
             self.commit_row(
                 None,
                 timestamp.map(str::to_string),
@@ -329,19 +293,25 @@ impl ConsoleBuffer {
                 false,
             );
         }
-        self.append_transcript(&raw, false);
     }
 
-    fn append_transcript(&mut self, raw: &str, clipped: bool) {
-        let marker = format!("{GAP_MARKER}\n");
-        if clipped {
-            let tail = utf8_tail(raw, CONSOLE_CAPACITY - marker.len());
-            self.transcript = format!("{marker}{tail}");
-        } else {
-            self.transcript.push_str(raw);
-            if self.transcript.len() > CONSOLE_CAPACITY {
-                let tail = utf8_tail(&self.transcript, TRANSCRIPT_TRIM_BYTES - marker.len());
-                self.transcript = format!("{marker}{tail}");
+    fn record(&mut self, timestamp: Option<&str>, prefix: &str, text: &str, ends_line: bool) {
+        if let Some(stamp) = timestamp {
+            let timed = self
+                .timed_transcript
+                .get_or_insert_with(|| self.transcript.clone());
+            timed.push_str(stamp);
+            timed.push_str("  ");
+        }
+        for output in std::iter::once(&mut self.transcript).chain(&mut self.timed_transcript) {
+            output.push_str(prefix);
+            output.push_str(text);
+            if ends_line {
+                output.push('\n');
+            }
+            if output.len() > CONSOLE_CAPACITY {
+                let tail = utf8_tail(output, TRANSCRIPT_TRIM_BYTES - GAP_MARKER.len() - 1);
+                *output = format!("{GAP_MARKER}\n{tail}");
             }
         }
     }
@@ -530,9 +500,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timed_export_preserves_long_rows_tx_and_gaps_independently_of_visible_history() {
+        let mut buffer = ConsoleBuffer::new(ConsoleMode::Serial);
+        let line = "测".repeat(MAX_LINE_BYTES);
+        buffer.append(&line, Some("t1"), false, AnsiStyle::PLAIN);
+        buffer.append_entry("send\r\nnext", LineKind::Tx, Some("t2"));
+        buffer.append("tail", Some("t3"), true, AnsiStyle::PLAIN);
+        assert_eq!(
+            buffer.transcript(),
+            format!("{line}\nTX  send\nTX  next\n…\ntail")
+        );
+        assert_eq!(
+            buffer.timestamped_transcript(),
+            format!("t1  {line}\nt2  TX  send\nt2  TX  next\n…\nt3  tail")
+        );
+        buffer.append("\n", Some("t4"), false, AnsiStyle::PLAIN);
+        buffer.append(&"a\n".repeat(MAX_ROWS), Some("t5"), false, AnsiStyle::PLAIN);
+        assert!(buffer.raw_rows().1);
+        assert!(
+            buffer
+                .timestamped_transcript()
+                .starts_with(&format!("t1  {line}\n"))
+        );
+        for _ in 0..24 {
+            buffer.append_entry(&line, LineKind::Normal, Some("t6"));
+        }
+        for text in [buffer.transcript(), buffer.timestamped_transcript()] {
+            assert!(text.len() <= CONSOLE_CAPACITY);
+            assert!(text.starts_with("…\n"));
+            assert!(text.ends_with(&format!("{line}\n")));
+        }
+    }
+
+    #[test]
     fn widest_row_uses_display_width_and_entries_keep_intentional_blank_lines() {
         let mut buffer = ConsoleBuffer::new(ConsoleMode::Build);
-        buffer.append_entry("构建完毕\r\n1234567890\n\n", LineKind::Info, None, false);
+        buffer.append_entry("构建完毕\r\n1234567890\n\n", LineKind::Info, None);
         assert_eq!(buffer.longest_row_index(), Some(1));
         assert_eq!(buffer.line_count(), 3);
         assert_eq!(buffer.transcript(), "构建完毕\n1234567890\n\n");
@@ -540,33 +543,26 @@ mod tests {
             "x".repeat(MAX_LINE_BYTES - 1).as_str(),
             None,
             false,
-            false,
             AnsiStyle::PLAIN,
         );
-        buffer.append("\n", None, false, false, AnsiStyle::PLAIN);
-        buffer.append(
-            &"y".repeat(MAX_LINE_BYTES),
-            None,
-            false,
-            false,
-            AnsiStyle::PLAIN,
-        );
+        buffer.append("\n", None, false, AnsiStyle::PLAIN);
+        buffer.append(&"y".repeat(MAX_LINE_BYTES), None, false, AnsiStyle::PLAIN);
         assert_eq!(buffer.longest_row_index(), Some(4));
-        buffer.append("中文", None, false, false, AnsiStyle::PLAIN);
+        buffer.append("中文", None, false, AnsiStyle::PLAIN);
         assert_eq!(buffer.longest_row_index(), Some(3));
     }
 
     #[test]
     fn longest_row_tracks_streamed_content_and_eviction() {
         let mut buffer = ConsoleBuffer::new(ConsoleMode::Serial);
-        buffer.append("longest\ntwo", None, false, false, AnsiStyle::PLAIN);
+        buffer.append("longest\ntwo", None, false, AnsiStyle::PLAIN);
         assert_eq!(buffer.longest_row_index(), Some(0));
-        buffer.append(" more words\n", None, false, false, AnsiStyle::PLAIN);
+        buffer.append(" more words\n", None, false, AnsiStyle::PLAIN);
         assert_eq!(buffer.longest_row_index(), Some(1));
         for _ in 0..MAX_ROWS {
-            buffer.append_entry("row", LineKind::Normal, None, false);
+            buffer.append_entry("row", LineKind::Normal, None);
         }
-        buffer.append_entry("new widest", LineKind::Normal, None, false);
+        buffer.append_entry("new widest", LineKind::Normal, None);
         assert_eq!(buffer.longest_row_index(), Some(buffer.line_count() - 1));
         buffer.clear();
         assert_eq!(buffer.longest_row_index(), None);
@@ -576,7 +572,7 @@ mod tests {
     fn evicts_at_row_cap_with_gap_marker_and_clamps_long_lines() {
         let mut buffer = ConsoleBuffer::new(ConsoleMode::Build);
         for i in 0..4050 {
-            buffer.append(&format!("line {i}\n"), None, false, false, AnsiStyle::PLAIN);
+            buffer.append(&format!("line {i}\n"), None, false, AnsiStyle::PLAIN);
         }
         let lines = buffer.lines();
         assert_eq!(lines[0].id, 0);
@@ -584,13 +580,7 @@ mod tests {
         assert!(lines.len() <= 2552);
 
         let long_line = "x".repeat(9000);
-        buffer.append(
-            &format!("{long_line}\n"),
-            None,
-            false,
-            false,
-            AnsiStyle::PLAIN,
-        );
+        buffer.append(&format!("{long_line}\n"), None, false, AnsiStyle::PLAIN);
         let last = buffer.lines().pop().unwrap();
         assert_eq!(last.text.len(), MAX_LINE_BYTES);
         assert!(last.text.starts_with('…'));
@@ -630,20 +620,8 @@ mod tests {
     #[test]
     fn build_mode_normalizes_crlf_across_chunks_and_classifies() {
         let mut buffer = ConsoleBuffer::new(ConsoleMode::Build);
-        buffer.append(
-            "main.c:10: error: oops\r",
-            None,
-            false,
-            false,
-            AnsiStyle::PLAIN,
-        );
-        buffer.append(
-            "\n[100%] Built target app\n",
-            None,
-            false,
-            false,
-            AnsiStyle::PLAIN,
-        );
+        buffer.append("main.c:10: error: oops\r", None, false, AnsiStyle::PLAIN);
+        buffer.append("\n[100%] Built target app\n", None, false, AnsiStyle::PLAIN);
         let lines = buffer.lines();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].kind, LineKind::Error);

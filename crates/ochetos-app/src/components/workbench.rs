@@ -475,7 +475,7 @@ impl WorkbenchView {
                                             else {
                                                 return;
                                             };
-                                            let text = tab.buffer.transcript().to_string();
+                                            let text = tab.transcript().to_string();
                                             if copy {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     text,
@@ -491,14 +491,25 @@ impl WorkbenchView {
                                 && let Some(state) = owner.read(cx).target(pid)
                             {
                                 let reconnect = state.prefs.auto_reconnect;
-                                menu = menu.separator().item(ui::target_pref_item(
-                                    l10n::tr("serial.autoReconnect"),
-                                    reconnect,
-                                    false,
-                                    &owner,
-                                    pid,
-                                    move |s| s.prefs.auto_reconnect = !reconnect,
-                                ));
+                                let timestamps = state.prefs.show_timestamps;
+                                menu = menu
+                                    .separator()
+                                    .item(ui::target_pref_item(
+                                        l10n::tr("serial.showTimestamps"),
+                                        timestamps,
+                                        false,
+                                        &owner,
+                                        pid,
+                                        move |s| s.prefs.show_timestamps = !timestamps,
+                                    ))
+                                    .item(ui::target_pref_item(
+                                        l10n::tr("serial.autoReconnect"),
+                                        reconnect,
+                                        false,
+                                        &owner,
+                                        pid,
+                                        move |s| s.prefs.auto_reconnect = !reconnect,
+                                    ));
                                 menu = super::serial_composer::format_menu(
                                     menu.separator(),
                                     &owner,

@@ -52,22 +52,49 @@ impl ConsoleTabState {
         }
     }
 
+    /// Return the same timestamp format for copy and export as for display.
+    pub fn transcript(&self) -> &str {
+        if self.show_timestamps {
+            self.buffer.timestamped_transcript()
+        } else {
+            self.buffer.transcript()
+        }
+    }
+
+    pub(super) fn set_timestamps(&mut self, show: bool) {
+        if self.show_timestamps != show {
+            self.show_timestamps = show;
+            self.last_searched = None;
+            self.search_results.matches.clear();
+            if self.find_open {
+                self.refresh_search();
+                self.reveal_selection();
+            } else {
+                self.selected_match = None;
+            }
+        }
+    }
+
     pub fn append_direct(&mut self, text: &str, kind: LineKind) {
-        self.buffer
-            .append_entry(text, kind, None, self.show_timestamps);
+        self.append_entry(text, kind, None);
+    }
+
+    pub(super) fn append_entry(&mut self, text: &str, kind: LineKind, timestamp: Option<&str>) {
+        self.buffer.append_entry(text, kind, timestamp);
         self.refresh_search();
     }
 
+    #[cfg(test)]
     pub fn append_stream(&mut self, text: &str) {
-        self.append_text(text, false);
+        self.append_text(text, false, None);
     }
 
     /// Resume parsing after a bounded producer batch, discarding incomplete escapes across gaps.
     pub(super) fn append_batch(&mut self, batch: &ConsoleBatch) {
-        self.append_text(&batch.text, batch.has_gap);
+        self.append_text(&batch.text, batch.has_gap, None);
     }
 
-    pub(super) fn append_text(&mut self, text: &str, gap: bool) {
+    pub(super) fn append_text(&mut self, text: &str, gap: bool, timestamp: Option<&str>) {
         if gap {
             self.ansi.reset();
         }
@@ -76,22 +103,12 @@ impl ConsoleTabState {
         }
         let segments = self.ansi.parse(text);
         if segments.is_empty() {
-            self.buffer.append(
-                "",
-                None,
-                self.show_timestamps,
-                gap,
-                ochetos_workbench::AnsiStyle::default(),
-            );
+            self.buffer
+                .append("", timestamp, gap, ochetos_workbench::AnsiStyle::default());
         } else {
             for (idx, seg) in segments.into_iter().enumerate() {
-                self.buffer.append(
-                    &seg.text,
-                    None,
-                    self.show_timestamps,
-                    idx == 0 && gap,
-                    seg.style,
-                );
+                self.buffer
+                    .append(&seg.text, timestamp, idx == 0 && gap, seg.style);
             }
         }
         self.refresh_search();

@@ -265,6 +265,15 @@ fn build_line_highlights(
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let t = cx.theme();
     let mut highlights = Vec::new();
+    if prefix_len > 0 {
+        highlights.push((
+            0..prefix_len,
+            HighlightStyle {
+                color: Some(t.muted_foreground),
+                ..Default::default()
+            },
+        ));
+    }
     let base_color: Hsla = match line.kind {
         LineKind::Error => t.danger,
         LineKind::Warning => t.warning,

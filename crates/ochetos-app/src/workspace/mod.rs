@@ -210,8 +210,8 @@ impl ProjectState {
     ) -> Self {
         Self {
             entry,
+            monitor: MonitorState::new(prefs.show_timestamps),
             state: TargetState::new(prefs, corrupt_prefs_error),
-            monitor: MonitorState::new(),
             build: ConsoleTabState::new(ConsoleMode::Build),
             needs_discovery: true,
             presets: Vec::new(),
@@ -254,10 +254,12 @@ pub struct MonitorState {
     pub output: ConsoleTabState,
 }
 impl MonitorState {
-    fn new() -> Self {
+    fn new(show_timestamps: bool) -> Self {
+        let mut output = ConsoleTabState::new(ConsoleMode::Serial);
+        output.set_timestamps(show_timestamps);
         Self {
             session: SerialMonitorSession::new(),
-            output: ConsoleTabState::new(ConsoleMode::Serial),
+            output,
         }
     }
 }
@@ -385,7 +387,7 @@ impl Workspace {
                 state: TargetState::new(store.data().flash_preferences.clone(), None),
             },
             serial: SerialState {
-                monitor: MonitorState::new(),
+                monitor: MonitorState::new(store.data().serial_preferences.show_timestamps),
                 state: TargetState::new(store.data().serial_preferences.clone(), None),
             },
             store,
@@ -546,6 +548,7 @@ impl Workspace {
             f(p);
             let reset_decoder = format != p.prefs.receive_format;
             let auto_reconnect = p.prefs.auto_reconnect;
+            let timestamps = p.prefs.show_timestamps;
             let next = &p.prefs.configuration.cmake;
             if previous != *next
                 && let Target::Project(pid) = id
@@ -559,16 +562,15 @@ impl Workspace {
                     }
                 }
             }
-            if reset_decoder && let Some(m) = self.monitor_mut(id) {
-                m.drain_rx(format);
-                m.finish_stream();
-            }
-            if !auto_reconnect
-                && self
-                    .monitor(id)
-                    .is_some_and(|m| m.session.reconnecting.is_some())
-            {
-                self.toggle_serial_monitor(id, cx);
+            if let Some(m) = self.monitor_mut(id) {
+                if reset_decoder {
+                    m.drain_rx(format);
+                    m.finish_stream();
+                }
+                m.output.set_timestamps(timestamps);
+                if !auto_reconnect && m.session.reconnecting.is_some() {
+                    self.toggle_serial_monitor(id, cx);
+                }
             }
             self.persist_target_prefs(id);
             cx.notify();

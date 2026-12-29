@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn navigation_orders_timestamp_before_text_and_rejects_stale_ranges() {
         let mut buffer = ConsoleBuffer::new(crate::ConsoleMode::Serial);
-        buffer.append_entry("11", LineKind::Normal, Some("11"), true);
+        buffer.append_entry("11", LineKind::Normal, Some("11"));
         let results = ConsoleSearchResults::new(&buffer.lines(), "1", true);
         for (idx, hit) in results.matches.iter().enumerate() {
             assert_eq!(results.index_of(Some(hit)), idx + 1);
