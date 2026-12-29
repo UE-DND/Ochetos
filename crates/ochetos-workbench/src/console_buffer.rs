@@ -309,10 +309,55 @@ impl ConsoleBuffer {
             if ends_line {
                 output.push('\n');
             }
-            if output.len() > CONSOLE_CAPACITY {
-                let tail = utf8_tail(output, TRANSCRIPT_TRIM_BYTES - GAP_MARKER.len() - 1);
-                *output = format!("{GAP_MARKER}\n{tail}");
+        }
+        if self.timestamped_transcript().len() > CONSOLE_CAPACITY {
+            self.trim_transcripts(timestamp, prefix);
+        }
+    }
+
+    fn trim_transcripts(&mut self, timestamp: Option<&str>, prefix: &str) {
+        let limit = TRANSCRIPT_TRIM_BYTES - GAP_MARKER.len() - 1;
+        let Some(timed) = &mut self.timed_transcript else {
+            let tail = utf8_tail(&self.transcript, limit);
+            self.transcript = format!("{GAP_MARKER}\n{tail}");
+            return;
+        };
+
+        // Both exports must start on the same record, even when timestamps
+        // account for most of the bytes. Walk only the suffix we will keep.
+        let mut plain_len = 0;
+        let mut timed_len = 0;
+        for (plain, stamped) in self
+            .transcript
+            .split_inclusive('\n')
+            .rev()
+            .zip(timed.split_inclusive('\n').rev())
+        {
+            if timed_len + stamped.len() > limit {
+                break;
             }
+            plain_len += plain.len();
+            timed_len += stamped.len();
+        }
+        if timed_len > 0 {
+            self.transcript = format!(
+                "{GAP_MARKER}\n{}",
+                &self.transcript[self.transcript.len() - plain_len..]
+            );
+            *timed = format!("{GAP_MARKER}\n{}", &timed[timed.len() - timed_len..]);
+        } else {
+            // A single oversized row still needs its original timestamp and TX label.
+            let stamp = if self.continues_line {
+                self.rows.back().and_then(|line| line.timestamp.as_deref())
+            } else {
+                timestamp
+            };
+            let stamp = stamp
+                .filter(|s| s.len() + 2 + prefix.len() < limit)
+                .map_or_default(|s| format!("{s}  "));
+            let tail = utf8_tail(&self.transcript, limit - stamp.len() - prefix.len());
+            *timed = format!("{GAP_MARKER}\n{stamp}{prefix}{tail}");
+            self.transcript = format!("{GAP_MARKER}\n{prefix}{tail}");
         }
     }
 
@@ -530,6 +575,31 @@ mod tests {
             assert!(text.starts_with("…\n"));
             assert!(text.ends_with(&format!("{line}\n")));
         }
+    }
+
+    #[test]
+    fn timestamp_toggle_keeps_the_same_records_after_export_rollover() {
+        let mut buffer = ConsoleBuffer::new(ConsoleMode::Serial);
+        let stamp = "+00:01:02.003";
+        for n in 0..22_000 {
+            buffer.append_entry(&format!("记录 {n}"), LineKind::Tx, Some(stamp));
+        }
+        let timed = buffer.timestamped_transcript();
+        assert!(timed.starts_with("…\n+00:01:02.003  TX  记录 "));
+        assert_eq!(timed.replace("+00:01:02.003  ", ""), buffer.transcript());
+        assert!(timed.ends_with("TX  记录 21999\n"));
+        buffer.append("first", Some(stamp), false, AnsiStyle::PLAIN);
+        buffer.append(
+            &"测".repeat(CONSOLE_CAPACITY / 3),
+            Some("later"),
+            false,
+            AnsiStyle::PLAIN,
+        );
+        buffer.finish_line();
+        let timed = buffer.timestamped_transcript();
+        assert!(timed.starts_with("…\n+00:01:02.003  测"));
+        assert_eq!(timed.replace("+00:01:02.003  ", ""), buffer.transcript());
+        assert!(timed.len() <= CONSOLE_CAPACITY);
     }
 
     #[test]
