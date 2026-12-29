@@ -1,17 +1,22 @@
 use super::{
     CancelToken, ChipConnection, ChipInformation, ChipReadStatus, Context, CubeProgrammer,
-    DFUDevice, DeviceDiscovery, FlashMethod, HardwareSelectionState, HashSet, OchetosError,
-    OptionBytesInfo, PendingOptionBytes, Result, STLinkProbe, SelectionScope, SerialDevice, Target,
-    ToolLog, Workspace, l10n, theme,
+    DFUDevice, DeviceDiscovery, FlashMethod, HardwareSelectionState, OchetosError, OptionBytesInfo,
+    PendingOptionBytes, Result, STLinkProbe, SelectionScope, SerialDevice, Target, ToolLog,
+    Workspace, l10n, theme,
 };
 
 impl Workspace {
     fn read_inventory(&mut self) -> Result<()> {
-        (self.serial_devices, self.probes, self.dfu_devices) = (
-            DeviceDiscovery::serial()?,
-            DeviceDiscovery::probes()?,
-            DeviceDiscovery::dfu_devices()?,
+        let serial = DeviceDiscovery::serial()?;
+        (self.probes, self.dfu_devices) =
+            (DeviceDiscovery::probes()?, DeviceDiscovery::dfu_devices()?);
+        self.chip_readings.retain_connections(
+            &self.probes,
+            &self.dfu_devices,
+            &self.serial_devices,
+            &serial,
         );
+        self.serial_devices = serial;
         Ok(())
     }
 
@@ -37,10 +42,6 @@ impl Workspace {
     }
 
     fn reconcile_hardware(&mut self, cx: &mut Context<'_, Self>) {
-        let mut active_ids: HashSet<u64> = self.probes.iter().map(|p| p.id).collect();
-        active_ids.extend(self.dfu_devices.iter().map(|d| d.id));
-        self.chip_readings.retain_connections(&active_ids);
-
         let mut waiting = Vec::new();
         let mut changed = Vec::new();
         for (owner, p, scope, session) in self

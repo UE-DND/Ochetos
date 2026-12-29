@@ -302,6 +302,12 @@ impl Workspace {
             _ => {}
         }
         if let WorkflowEvent::ChipRead(conn, chip) = event {
+            // The UI may already have processed a new attachment on the same COM port.
+            if let ChipConnection::Uart(device) = &conn
+                && !self.serial_devices.contains(device)
+            {
+                return;
+            }
             self.chip_readings
                 .insert(conn.id(), ChipReadStatus::Ready(*chip));
             return;

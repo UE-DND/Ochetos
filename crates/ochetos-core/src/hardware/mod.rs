@@ -257,7 +257,23 @@ impl ChipReadings {
         self.entries.insert(id, status);
     }
 
-    pub fn retain_connections(&mut self, connected: &HashSet<u64>) {
+    /// Keeps readings for the same live attachments across device scans.
+    pub fn retain_connections(
+        &mut self,
+        probes: &[STLinkProbe],
+        dfu: &[DFUDevice],
+        previous_ports: &[SerialDevice],
+        ports: &[SerialDevice],
+    ) {
+        let mut connected: HashSet<_> = probes.iter().map(|p| p.id).collect();
+        connected.extend(dfu.iter().map(|d| d.id));
+        // A COM number may be reused between scans without an observed removal.
+        connected.extend(
+            ports
+                .iter()
+                .filter(|p| previous_ports.contains(p))
+                .map(|p| p.registry_id),
+        );
         self.entries.retain(|id, _| connected.contains(id));
     }
 }
@@ -309,6 +325,41 @@ impl SessionIdTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uart_reading_survives_refresh_until_the_port_changes_devices() {
+        let port = SerialDevice {
+            id: "COM3".into(),
+            label: "COM3".into(),
+            registry_id: 7,
+            is_usb: true,
+            product_name: None,
+            usb_identity: Some(UsbIdentity {
+                vendor_id: 0x0483,
+                product_id: 0x5740,
+                serial_number: "A".into(),
+                interface_number: Some(0),
+            }),
+        };
+        let status = ChipReadStatus::Ready(ChipInformation {
+            id: 0x413,
+            flash_bytes: Some(1024 * 1024),
+            name: None,
+            revision: None,
+            bootloader: None,
+            voltage: None,
+            probe_serial_number: None,
+        });
+        let mut cache = ChipReadings::new();
+        cache.insert(port.registry_id, status.clone());
+        let original = std::slice::from_ref(&port);
+        cache.retain_connections(&[], &[], original, original);
+        assert_eq!(cache.get(port.registry_id), Some(&status));
+        let mut replacement = port.clone();
+        replacement.usb_identity.as_mut().unwrap().serial_number = "B".into();
+        cache.retain_connections(&[], &[], original, &[replacement]);
+        assert_eq!(cache.get(port.registry_id), None);
+    }
 
     #[test]
     fn serial_decoder_retains_partial_utf8_across_chunks() {
