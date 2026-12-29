@@ -258,7 +258,7 @@ pub fn render_devices(ws: &Workspace, ws_entity: &Entity<Workspace>, cx: &App) -
         IconName::RefreshCw,
         l10n::tr("help.scanDevices"),
     )
-    .on_click(ui::ws_click(ws_entity, |w, _| w.refresh_hardware()));
+    .on_click(ui::ws_click(ws_entity, Workspace::refresh_hardware));
     let owner = ws_entity.clone();
     let body = div()
         .id("devices-root")

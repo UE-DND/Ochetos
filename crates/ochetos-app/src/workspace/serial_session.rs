@@ -1,5 +1,5 @@
 use ochetos_core::error::Result;
-use ochetos_core::hardware::{SerialConnection, SerialDecoder, SerialDevice};
+use ochetos_core::hardware::{SerialConnection, SerialDecoder, SerialDevice, UsbIdentity};
 use ochetos_core::project::SerialSettings;
 use ochetos_core::serial_traffic::{SerialFormat, SerialHexView};
 use std::collections::VecDeque;
@@ -28,7 +28,19 @@ impl PendingRx {
     }
 }
 
+/// Only the original USB interface can resume an interrupted session.
+pub struct Reconnect {
+    pub(super) identity: UsbIdentity,
+    /// Last known port name, shown even if the system reuses the path.
+    pub label: String,
+    pub(super) busy: bool,
+    pub(super) retry: Option<gpui_kit::Task<()>>,
+}
+
 pub struct SerialMonitorSession {
+    /// A pending retry owns no handle and cannot send data.
+    pub reconnecting: Option<Reconnect>,
+    pub(super) unique_identity: Option<UsbIdentity>,
     pending: Arc<Mutex<PendingRx>>,
     pub connection_id: Option<Uuid>,
     pub sending: bool,
@@ -43,6 +55,8 @@ pub struct SerialMonitorSession {
 impl SerialMonitorSession {
     pub fn new() -> Self {
         Self {
+            reconnecting: None,
+            unique_identity: None,
             pending: Arc::default(),
             connection_id: None,
             sending: false,
@@ -57,6 +71,11 @@ impl SerialMonitorSession {
 
     pub const fn is_connected(&self) -> bool {
         self.connection.is_some()
+    }
+
+    /// Keep the port selection and framing locked while waiting for the device.
+    pub const fn is_listening(&self) -> bool {
+        self.is_connected() || self.reconnecting.is_some()
     }
 
     pub fn connect(
@@ -85,6 +104,7 @@ impl SerialMonitorSession {
             },
             on_disconnect,
         )?;
+        self.reconnecting = None;
         self.connection_id = Some(id);
         self.active_port = Some(device.id.clone());
         self.connection = Some(Arc::new(conn));
@@ -95,6 +115,8 @@ impl SerialMonitorSession {
         if let Some(conn) = self.connection.take() {
             conn.close();
         }
+        self.reconnecting = None;
+        self.unique_identity = None;
         self.connection_id = None;
         self.sending = false;
         self.active_port = None;

@@ -5,6 +5,7 @@ use crate::ui;
 use crate::workspace::Target;
 use crate::workspace::Workspace;
 use crate::workspace::output::ConsoleKind;
+use crate::workspace::serial_session::SerialMonitorSession;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -63,7 +64,7 @@ impl ConsoleViewport {
             .child(
                 button("refresh-devices", "action.refreshDevices")
                     .custom(style.foreground(primary).color(primary.opacity(0.08)))
-                    .on_click(ui::ws_click(&self.ws, |w, _| w.refresh_hardware())),
+                    .on_click(ui::ws_click(&self.ws, Workspace::refresh_hardware)),
             )
             .child(
                 button("view-devices", "action.viewDevices")
@@ -343,21 +344,25 @@ impl ConsoleViewport {
             .tool_status
             .as_ref()
             .is_some_and(|s| s.build_issue.is_none());
-        let connected = self
+        let session = self
             .target
             .and_then(|id| workspace.monitor(id))
-            .is_some_and(|m| m.session.is_connected());
+            .map(|m| &m.session);
+        let listening = session.is_some_and(SerialMonitorSession::is_listening);
         let empty_msg = l10n::tr(match self.kind {
             ConsoleKind::Build if project.is_some() => "console.buildLog.emptyTitle",
             ConsoleKind::Build => "console.flash.emptyTitle",
             ConsoleKind::ToolLog => "toolLog.emptyTitle",
-            ConsoleKind::Serial if connected => "console.serial.emptyTitleConnected",
+            ConsoleKind::Serial if session.is_some_and(|s| s.reconnecting.is_some()) => {
+                "serial.waiting"
+            }
+            ConsoleKind::Serial if listening => "console.serial.emptyTitleConnected",
             ConsoleKind::Serial if workspace.serial_devices.is_empty() => {
                 "quickbar.serial.noDevice"
             }
             ConsoleKind::Serial => "console.serial.emptyTitleDisconnected",
         });
-        let glyph = if serial && !connected {
+        let glyph = if serial && !listening {
             IconName::Unlink
         } else {
             IconName::SquareTerminal
@@ -384,7 +389,7 @@ impl ConsoleViewport {
                         .child(l10n::tr("console.buildLog.emptySubtitleProject")),
                 )
             })
-            .when(serial && !connected, |d| d.child(self.serial_actions(cx)))
+            .when(serial && !listening, |d| d.child(self.serial_actions(cx)))
             .when_some(project, |d, id| {
                 let style = ButtonCustomVariant::new(cx)
                     .color(cx.theme().info.opacity(0.08))

@@ -37,6 +37,8 @@ pub fn render_status_bar(ws: &Workspace, owner: &Entity<Workspace>, cx: &App) ->
                     let key = if ws.active_pane() == ConsolePane::Serial {
                         if monitor.is_some_and(|m| m.session.is_connected()) {
                             "accessibility.connected"
+                        } else if monitor.is_some_and(|m| m.session.reconnecting.is_some()) {
+                            "statusBar.guidance.reconnecting"
                         } else if ws.serial_devices.is_empty() {
                             "statusBar.guidance.connectSerial"
                         } else if let Some(port) = &p.prefs.selected_monitor_port

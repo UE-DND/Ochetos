@@ -212,7 +212,7 @@ pub fn target_picker(
                             l10n::tr("action.refreshDevices"),
                             false,
                             &ws_hw,
-                            |w, _| w.refresh_hardware(),
+                            Workspace::refresh_hardware,
                         ))
                         .item(ui::menu_item(
                             l10n::tr("help.openDevices"),

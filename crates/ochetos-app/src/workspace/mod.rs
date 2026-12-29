@@ -376,7 +376,7 @@ impl Workspace {
             }
         });
         let hw_tx = event_tx.clone();
-        let monitor = DeviceMonitor::new(move || hw_tx.post(|w, _| w.refresh_hardware()));
+        let monitor = DeviceMonitor::new(move || hw_tx.post(Self::refresh_hardware));
 
         let mut ws = Self {
             flash: FlashState {
@@ -429,7 +429,7 @@ impl Workspace {
         if let Page::Project(id) = ws.active_page {
             ws.load_project(id, cx);
         }
-        ws.refresh_hardware();
+        ws.refresh_hardware(cx);
         // Test windows use synthetic projects and must never invoke a host toolchain.
         #[cfg(not(test))]
         {
@@ -545,6 +545,7 @@ impl Workspace {
             let previous = p.prefs.configuration.cmake.clone();
             f(p);
             let reset_decoder = format != p.prefs.receive_format;
+            let auto_reconnect = p.prefs.auto_reconnect;
             let next = &p.prefs.configuration.cmake;
             if previous != *next
                 && let Target::Project(pid) = id
@@ -561,6 +562,13 @@ impl Workspace {
             if reset_decoder && let Some(m) = self.monitor_mut(id) {
                 m.drain_rx(format);
                 m.finish_stream();
+            }
+            if !auto_reconnect
+                && self
+                    .monitor(id)
+                    .is_some_and(|m| m.session.reconnecting.is_some())
+            {
+                self.toggle_serial_monitor(id, cx);
             }
             self.persist_target_prefs(id);
             cx.notify();
@@ -653,7 +661,7 @@ impl Workspace {
             ProjectPreferences::default(),
             None,
         ));
-        self.refresh_hardware();
+        self.refresh_hardware(cx);
         self.navigate(Page::Project(id), cx);
     }
 

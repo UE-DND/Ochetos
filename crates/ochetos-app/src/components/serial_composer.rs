@@ -547,16 +547,15 @@ impl SerialComposer {
         let Some(monitor) = ws.monitor(pid) else {
             return div();
         };
-        let connected = monitor.session.is_connected();
+        let locked = monitor.session.is_listening();
         let serial_cfg = proj.prefs.configuration.serial.clone();
         let conflict = proj
             .prefs
             .selected_monitor_port
             .as_deref()
-            .filter(|_| !connected)
+            .filter(|_| !locked)
             .and_then(|port| ws.port_conflict(port));
         let unavailable = conflict.is_some();
-        let locked = connected;
 
         let port = proj
             .prefs
@@ -564,9 +563,14 @@ impl SerialComposer {
             .as_ref()
             .and_then(|id| ws.serial_devices.iter().find(|d| &d.id == id));
         let port_available = port.is_some();
-        let port_label = port.map_or_else(
-            || l10n::tr("quickbar.serial.selectMonitor"),
-            |d| d.label.clone(),
+        let port_label = monitor.session.reconnecting.as_ref().map_or_else(
+            || {
+                port.map_or_else(
+                    || l10n::tr("quickbar.serial.selectMonitor"),
+                    |d| d.label.clone(),
+                )
+            },
+            |wait| wait.label.clone(),
         );
 
         let ws_port = self.ws.clone();
@@ -586,7 +590,7 @@ impl SerialComposer {
                         let Some(proj) = w.target(pid) else {
                             return m;
                         };
-                        let locked = w.monitor(pid).is_some_and(|m| m.session.is_connected());
+                        let locked = w.monitor(pid).is_some_and(|m| m.session.is_listening());
                         let selected = proj.prefs.selected_monitor_port.clone();
                         if w.serial_devices.is_empty() {
                             m = m.item(
@@ -612,7 +616,7 @@ impl SerialComposer {
                             l10n::tr("quickbar.serial.refresh"),
                             false,
                             &ws_port,
-                            |w, _| w.refresh_hardware(),
+                            Workspace::refresh_hardware,
                         ))
                     }),
             )
@@ -690,10 +694,10 @@ impl SerialComposer {
             .child(
                 Button::new("serial-connect-btn")
                     .when_some(conflict, Button::tooltip)
-                    .disabled(unavailable || (!connected && !port_available))
+                    .disabled(unavailable || (!locked && !port_available))
                     .xsmall()
                     .map(|btn| {
-                        if connected {
+                        if locked {
                             btn.danger().outline()
                         } else {
                             btn.ghost().text_color(cx.theme().primary.opacity(
@@ -705,12 +709,14 @@ impl SerialComposer {
                             ))
                         }
                     })
-                    .icon(icon(if connected {
+                    .icon(icon(if locked {
                         IconName::Square
                     } else {
                         IconName::AudioLines
                     }))
-                    .label(l10n::tr(if connected {
+                    .label(l10n::tr(if monitor.session.reconnecting.is_some() {
+                        "action.cancelReconnect"
+                    } else if locked {
                         "action.disconnectSerial"
                     } else {
                         "action.openSerial"

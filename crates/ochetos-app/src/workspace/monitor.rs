@@ -1,9 +1,28 @@
 use super::{
-    Context, LineKind, MonitorState, Result, SerialCommand, SerialSnippet, Target, Uuid, Workspace,
-    l10n, theme,
+    Context, LineKind, MonitorState, OchetosError, Result, SerialCommand, SerialDevice,
+    SerialSnippet, Target, Uuid, Workspace, l10n, serial_session::Reconnect, theme,
 };
-
+use ochetos_core::error::ErrorCode;
+use ochetos_core::hardware::UsbIdentity;
 use ochetos_core::serial_traffic::SerialFormat;
+use std::time::Duration;
+
+pub(super) fn matching_port<'a>(
+    devices: &'a [SerialDevice],
+    identity: &UsbIdentity,
+) -> Result<Option<&'a SerialDevice>> {
+    let mut matches = devices
+        .iter()
+        .filter(|d| d.usb_identity.as_ref() == Some(identity));
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(OchetosError::coded(
+            ErrorCode::DeviceAmbiguous,
+            "serial.reconnectManually",
+        ));
+    }
+    Ok(first)
+}
 
 impl MonitorState {
     pub(super) fn drain_rx(&mut self, format: SerialFormat) {
@@ -52,7 +71,7 @@ impl Workspace {
             return;
         };
         if let Some(proj) = self.monitor_mut(target)
-            && proj.session.is_connected()
+            && proj.session.is_listening()
         {
             proj.disconnect(format);
             proj.output
@@ -63,7 +82,6 @@ impl Workspace {
         let Some(state) = self.target(target) else {
             return;
         };
-        let settings = state.prefs.configuration.serial.clone();
         let Some(port_id) = state.prefs.selected_monitor_port.clone() else {
             self.set_banner(
                 theme::CalloutKind::Warning,
@@ -85,16 +103,32 @@ impl Workspace {
         if let Some(err) = self.port_conflict(&port_id) {
             return self.report_error(err, cx);
         }
+        if let Err(err) = self.open_monitor_port(target, &device) {
+            self.report_error(err, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_monitor_port(&mut self, target: Target, device: &SerialDevice) -> Result<()> {
+        let Some(state) = self.target(target) else {
+            return Ok(());
+        };
+        let settings = state.prefs.configuration.serial.clone();
+        // A duplicate at the start is ambiguous even if only one remains after unplugging.
+        let identity = device
+            .usb_identity
+            .clone()
+            .filter(|id| matches!(matching_port(&self.serial_devices, id), Ok(Some(_))));
+        let label = device.label.clone();
         let tx_rx = self.event_tx.clone();
         let tx_disc = self.event_tx.clone();
         let session = Uuid::new_v4();
         let Some(proj) = self.monitor_mut(target) else {
-            return;
+            return Ok(());
         };
-
-        match proj.session.connect(
+        proj.session.connect(
             session,
-            &device,
+            device,
             &settings,
             move || {
                 tx_rx.post(move |w, _| {
@@ -108,27 +142,133 @@ impl Workspace {
             },
             move |reason| {
                 let reason = reason.to_string();
-                tx_disc.post(move |w, _| {
-                    if let Some(format) = w.target(target).map(|s| s.prefs.receive_format)
-                        && let Some(proj) = w.connected_monitor_mut(target, session)
-                    {
-                        proj.disconnect(format);
-                        proj.output.append_direct(&reason, LineKind::Warning);
-                    }
+                let label = label.clone();
+                tx_disc.post(move |w, cx| {
+                    w.monitor_disconnected(target, session, &reason, label, cx);
                 });
             },
-        ) {
-            Ok(()) => {
-                proj.output.append_direct(
-                    &l10n::tr_args("status.serialListening", &[&device.label]),
-                    LineKind::Success,
-                );
+        )?;
+        proj.session.unique_identity = identity;
+        proj.output.append_direct(
+            &l10n::tr_args("status.serialListening", &[&device.label]),
+            LineKind::Success,
+        );
+        Ok(())
+    }
+
+    fn monitor_disconnected(
+        &mut self,
+        target: Target,
+        session: Uuid,
+        reason: &str,
+        label: String,
+        cx: &Context<'_, Self>,
+    ) {
+        let Some(state) = self.target(target) else {
+            return;
+        };
+        let format = state.prefs.receive_format;
+        let reconnect = state.prefs.auto_reconnect;
+        let Some(monitor) = self.connected_monitor_mut(target, session) else {
+            return;
+        };
+        let identity = monitor.session.unique_identity.take();
+        monitor.disconnect(format);
+        monitor.output.append_direct(reason, LineKind::Warning);
+        if !reconnect {
+            return;
+        }
+        let Some(identity) = identity else {
+            monitor
+                .output
+                .append_direct(&l10n::tr("serial.reconnectManually"), LineKind::Warning);
+            return;
+        };
+        monitor
+            .output
+            .append_direct(&l10n::tr("serial.waiting"), LineKind::Info);
+        monitor.session.reconnecting = Some(Reconnect {
+            identity,
+            label,
+            retry: None,
+            busy: false,
+        });
+        // The arrival notification can precede the old reader's disconnect callback.
+        self.schedule_retry(target, cx);
+    }
+
+    fn schedule_retry(&mut self, target: Target, cx: &Context<'_, Self>) {
+        if let Some(wait) = self
+            .monitor_mut(target)
+            .and_then(|m| m.session.reconnecting.as_mut())
+            && wait.retry.is_none()
+        {
+            wait.retry = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(wait) = w
+                        .monitor_mut(target)
+                        .and_then(|m| m.session.reconnecting.as_mut())
+                    {
+                        wait.retry = None;
+                        w.retry_monitor(target, cx);
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    }
+
+    /// Idle until the next hotplug notification if the original device is absent.
+    pub(super) fn retry_monitor(&mut self, target: Target, cx: &Context<'_, Self>) {
+        let Some(wait) = self
+            .monitor(target)
+            .and_then(|m| m.session.reconnecting.as_ref())
+        else {
+            return;
+        };
+        let result = match matching_port(&self.serial_devices, &wait.identity) {
+            Ok(None) => return,
+            Ok(Some(device)) => {
+                let device = device.clone();
+                self.port_conflict(&device.id).map_or_else(
+                    || self.open_monitor_port(target, &device).map(|()| device.id),
+                    |reason| Err(OchetosError::coded_msg(ErrorCode::PortBusy, reason)),
+                )
+            }
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(port) => {
+                if let Some(state) = self.target_mut(target)
+                    && state.prefs.selected_monitor_port.as_ref() != Some(&port)
+                {
+                    state.prefs.selected_monitor_port = Some(port);
+                    self.persist_target_prefs(target);
+                }
+            }
+            Err(err) if matches!(err.code(), ErrorCode::PortBusy | ErrorCode::DeviceNotFound) => {
+                if err.code() == ErrorCode::PortBusy
+                    && let Some(monitor) = self.monitor_mut(target)
+                    && let Some(wait) = &mut monitor.session.reconnecting
+                    && !wait.busy
+                {
+                    wait.busy = true;
+                    monitor
+                        .output
+                        .append_direct(&err.to_string(), LineKind::Warning);
+                }
+                self.schedule_retry(target, cx);
             }
             Err(err) => {
-                self.set_banner(theme::CalloutKind::Danger, err.to_string());
+                if let Some(monitor) = self.monitor_mut(target) {
+                    monitor.session.reconnecting = None;
+                    monitor
+                        .output
+                        .append_direct(&err.to_string(), LineKind::Error);
+                }
             }
         }
-        cx.notify();
     }
 
     pub fn send_serial_command(
@@ -209,8 +349,125 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::MonitorState;
-    use ochetos_core::serial_traffic::SerialFormat;
+    use super::*;
+    use crate::preferences::PreferencesStore;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    fn port(path: &str, serial: &str, interface: u8) -> SerialDevice {
+        SerialDevice {
+            id: path.into(),
+            label: path.into(),
+            registry_id: 12,
+            is_usb: true,
+            product_name: None,
+            usb_identity: Some(UsbIdentity {
+                vendor_id: 0x0483,
+                product_id: 0x5740,
+                serial_number: serial.into(),
+                interface_number: Some(interface),
+            }),
+        }
+    }
+
+    #[test]
+    fn reconnect_follows_the_unique_usb_interface_across_port_changes() {
+        let original = port("COM3", "A", 0).usb_identity.unwrap();
+        let mut ports = vec![port("COM3", "B", 0), port("COM4", "A", 1)];
+        assert_eq!(matching_port(&ports, &original).unwrap(), None);
+        ports.push(port("COM5", "A", 0));
+        assert_eq!(matching_port(&ports, &original).unwrap(), Some(&ports[2]));
+        ports.push(port("COM6", "A", 0));
+        assert_eq!(
+            matching_port(&ports, &original).unwrap_err().code(),
+            ErrorCode::DeviceAmbiguous
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_respects_reservations_and_cancellation_and_stops_on_ambiguity(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::lock_workspace_test();
+        let root = std::env::temp_dir().join(format!("ochetos-reconnect-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("settings.json");
+        let _cleanup = std::mem::DropGuard::new(root, |dir| std::fs::remove_dir_all(dir).unwrap());
+        let mut store = PreferencesStore::load_or_default(file.clone()).unwrap();
+        store.data_mut().auto_check_updates = false;
+        let ws = cx.new(|cx| Workspace::initialize(store, cx));
+        let owner = Target::Serial;
+        let device = port("COM5", "A", 0);
+        let disconnect = |w: &mut Workspace, cx: &Context<'_, Workspace>| {
+            let session = Uuid::new_v4();
+            w.serial.monitor.session.connection_id = Some(session);
+            w.serial.monitor.session.unique_identity = device.usb_identity.clone();
+            w.monitor_disconnected(owner, session, "lost", "COM3".into(), cx);
+            w.monitor_disconnected(owner, session, "stale", "COM3".into(), cx);
+            assert!(
+                !w.serial
+                    .monitor
+                    .output
+                    .buffer
+                    .transcript()
+                    .contains("stale")
+            );
+        };
+        ws.update(cx, |w, cx| {
+            w.update_target_prefs(owner, cx, |s| {
+                s.prefs.auto_reconnect = true;
+                s.prefs.selected_monitor_port = Some("COM3".into());
+            });
+            w.serial_devices = vec![device.clone()];
+            w.start_task("UART".into(), None, false);
+            w.active_task.as_mut().unwrap().uart_port = Some(device.id.clone());
+            disconnect(w, cx);
+            w.retry_monitor(owner, cx);
+            assert_eq!(
+                w.serial.monitor.output.buffer.lines().last().unwrap().text,
+                w.port_conflict(&device.id).unwrap()
+            );
+            assert!(w.serial.monitor.session.is_listening());
+            assert!(w.serial.monitor.session.begin_send().is_none());
+            assert_eq!(w.monitor_owner("COM5"), None);
+            assert_eq!(
+                w.serial.state.prefs.selected_monitor_port.as_deref(),
+                Some("COM3")
+            );
+        });
+        cx.run_until_parked();
+        ws.update(cx, |w, cx| {
+            w.toggle_serial_monitor(owner, cx);
+            assert!(!w.serial.monitor.session.is_listening());
+            w.active_task = None;
+            w.serial_devices.push(port("COM6", "A", 0));
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        ws.update(cx, |w, cx| {
+            let monitor = &w.serial.monitor;
+            assert_eq!(
+                monitor.output.buffer.lines().last().unwrap().text,
+                l10n::tr("status.serialStopped")
+            );
+            disconnect(w, cx);
+            w.retry_monitor(owner, cx);
+            assert!(!w.serial.monitor.session.is_listening());
+            assert_eq!(
+                w.serial.monitor.output.buffer.lines().last().unwrap().text,
+                l10n::tr("serial.reconnectManually")
+            );
+            disconnect(w, cx);
+            w.update_target_prefs(owner, cx, |s| s.prefs.auto_reconnect = false);
+            assert!(!w.serial.monitor.session.is_listening());
+            assert!(
+                !PreferencesStore::load_or_default(file)
+                    .unwrap()
+                    .data()
+                    .serial_preferences
+                    .auto_reconnect
+            );
+        });
+    }
 
     #[test]
     fn format_changes_separate_rows_and_reset_incomplete_utf8_ansi_and_hex() {

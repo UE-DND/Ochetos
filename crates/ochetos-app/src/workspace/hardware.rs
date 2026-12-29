@@ -15,7 +15,8 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn refresh_hardware(&mut self) {
+    /// Reconcile device selections and wake interrupted monitors after a successful scan.
+    pub fn refresh_hardware(&mut self, cx: &mut Context<'_, Self>) {
         // Reconcile only a complete snapshot. An enumeration error must not
         // erase a manual selection or look like an unplug event.
         if let Err(err) = self.read_inventory() {
@@ -27,8 +28,9 @@ impl Workspace {
         active_ids.extend(self.dfu_devices.iter().map(|d| d.id));
         self.chip_readings.retain_connections(&active_ids);
 
+        let mut waiting = Vec::new();
         let mut changed = Vec::new();
-        for (owner, p, scope, connected) in self
+        for (owner, p, scope, session) in self
             .projects
             .iter_mut()
             .map(|p| {
@@ -36,7 +38,7 @@ impl Workspace {
                     Target::Project(p.entry.id),
                     &mut p.state,
                     SelectionScope::ALL,
-                    p.monitor.session.is_connected(),
+                    Some(&mut p.monitor.session),
                 )
             })
             .chain([
@@ -44,16 +46,28 @@ impl Workspace {
                     Target::Flash,
                     &mut self.flash.state,
                     SelectionScope::FLASH,
-                    false,
+                    None,
                 ),
                 (
                     Target::Serial,
                     &mut self.serial.state,
                     SelectionScope::MONITOR,
-                    self.serial.monitor.session.is_connected(),
+                    Some(&mut self.serial.monitor.session),
                 ),
             ])
         {
+            let listening = session.is_some_and(|session| {
+                if session.reconnecting.is_some() {
+                    waiting.push(owner);
+                }
+                // Once a duplicate has appeared, the remaining device could be either one.
+                if let Some(id) = &session.unique_identity
+                    && super::monitor::matching_port(&self.serial_devices, id).is_err()
+                {
+                    session.unique_identity = None;
+                }
+                session.is_listening()
+            });
             let state = p.selection_state();
             let resolved = p.auto_selection.resolve(
                 &state,
@@ -61,7 +75,7 @@ impl Workspace {
                 &self.probes,
                 &self.dfu_devices,
                 scope,
-                connected,
+                listening,
             );
             if state != resolved {
                 p.apply_selection_state(resolved);
@@ -71,6 +85,10 @@ impl Workspace {
         for owner in changed {
             self.persist_target_prefs(owner);
         }
+        for owner in waiting {
+            self.retry_monitor(owner, cx);
+        }
+        cx.notify();
     }
 
     /// Return the monitor that owns this port, even when its page is hidden.

@@ -87,7 +87,7 @@ impl Workspace {
                 self.show_pane(ConsolePane::Serial, cx);
             }
             Some(_) => self.navigate(Page::Serial, cx),
-            None if self.serial.monitor.session.is_connected() => {
+            None if self.serial.monitor.session.is_listening() => {
                 self.report_error(super::l10n::tr("error.disconnectMonitor"), cx);
             }
             None => {
