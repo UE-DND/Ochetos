@@ -189,6 +189,13 @@ struct StopSpec {
     until_regex: Option<Regex>,
 }
 
+#[derive(Default)]
+struct MatchWindow {
+    text: String,
+    // After eviction, one preceding character supplies context for regex boundaries.
+    start: usize,
+}
+
 impl StopSpec {
     const fn has_any(&self) -> bool {
         self.duration.is_some()
@@ -229,34 +236,31 @@ impl StopSpec {
         (&data[..len], reason)
     }
 
-    fn matches(&self, window: &mut String, text: &str) -> bool {
+    fn matches(&self, window: &mut MatchWindow, text: &str) -> bool {
         if text.is_empty() || !self.waits_for_match() {
             return false;
         }
-        window.push_str(text);
-        let keep = if let Some(needle) = &self.until {
-            if window.contains(needle) {
+        window.text.push_str(text);
+        let buffer = &mut window.text;
+        if let Some(needle) = &self.until {
+            if buffer.contains(needle) {
                 return true;
             }
             // Only a suffix shorter than the literal can straddle the next read.
-            needle.len().saturating_sub(1)
-        } else {
-            if self
-                .until_regex
-                .as_ref()
-                .is_some_and(|re| re.is_match(window))
-            {
+            let keep = needle.len().saturating_sub(1);
+            let cut = buffer.ceil_char_boundary(buffer.len().saturating_sub(keep));
+            buffer.drain(..cut);
+        } else if let Some(regex) = &self.until_regex {
+            if regex.is_match_at(buffer, window.start) {
                 return true;
             }
-            // Test the whole window before trimming, including matches crossing 64 KiB.
-            if window.len() <= 64 * 1024 {
-                return false;
+            if buffer.len() > 64 * 1024 {
+                // Never let a sliding window invent a start of stream, line or word.
+                let start = buffer.ceil_char_boundary(buffer.len() - 32 * 1024);
+                let context = buffer.floor_char_boundary(start - 1);
+                buffer.drain(..context);
+                window.start = start - context;
             }
-            32 * 1024
-        };
-        if window.len() > keep {
-            let safe = window.ceil_char_boundary(window.len() - keep);
-            window.drain(..safe);
         }
         false
     }
@@ -523,7 +527,7 @@ fn monitor_open(
     let mut hex_view = SerialHexView::new();
     let mut rx_bytes = 0usize;
     let mut rx_lines = 0usize;
-    let mut matched_window = String::new();
+    let mut matched_window = MatchWindow::default();
     let mut json_output = String::new();
     let mut json_truncated = false;
     let mut batch = RxBatch::default();
@@ -895,7 +899,7 @@ mod tests {
             ..StopSpec::default()
         };
         let (mut bytes, mut lines) = (0, 0);
-        let mut window = String::new();
+        let mut window = MatchWindow::default();
         let (first, reason) = stop.accept(b"one\r\nt", &mut bytes, &mut lines);
         assert_eq!(reason, None);
         assert!(!stop.matches(&mut window, str::from_utf8(first).unwrap()));
@@ -910,18 +914,40 @@ mod tests {
     }
 
     #[test]
+    fn evicting_regex_history_does_not_create_false_boundaries() {
+        let chunk = format!("{}测READY{}", "x".repeat(33_000), "y".repeat(32 * 1024 - 5));
+        for pattern in [r"\AREADY", r"(?m)^READY", r"\bREADY"] {
+            let stop = StopSpec {
+                until_regex: Some(Regex::new(pattern).unwrap()),
+                ..StopSpec::default()
+            };
+            let mut window = MatchWindow::default();
+            assert!(!stop.matches(&mut window, &chunk));
+            assert!(!stop.matches(&mut window, "next"));
+            assert_eq!(stop.matches(&mut window, "\nREADY"), pattern != r"\AREADY");
+        }
+        let stop = StopSpec {
+            until_regex: Some(Regex::new(r"(?m)^READYy+done").unwrap()),
+            ..StopSpec::default()
+        };
+        let mut window = MatchWindow::default();
+        assert!(!stop.matches(&mut window, &chunk.replace('测', "\n")));
+        assert!(stop.matches(&mut window, "done"));
+    }
+
+    #[test]
     fn serial_matches_across_unicode_reads_and_before_window_eviction() {
         let mut stop = StopSpec {
             until: Some("就绪".into()),
             ..StopSpec::default()
         };
-        let mut window = String::new();
+        let mut window = MatchWindow::default();
         assert!(!stop.matches(&mut window, &format!("{}就", "测".repeat(25_000))));
-        assert_eq!(window, "就");
+        assert_eq!(window.text, "就");
         assert!(stop.matches(&mut window, "绪"));
         stop.until = None;
         stop.until_regex = Some(Regex::new("start.*finish").unwrap());
-        window.clear();
+        window = MatchWindow::default();
         assert!(!stop.matches(&mut window, &format!("start{}", "x".repeat(65_530))));
         assert!(stop.matches(&mut window, "finish"));
     }
