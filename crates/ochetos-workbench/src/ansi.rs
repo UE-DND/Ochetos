@@ -61,6 +61,7 @@ enum ParserState {
     #[default]
     Text,
     Escape,
+    Intermediate,
     Csi(String),
     DiscardCsi,
     Osc {
@@ -114,7 +115,7 @@ impl AnsiStreamParser {
         if input.is_empty() {
             return Vec::new();
         }
-        if self.state == ParserState::Text && !input.contains('\x1b') {
+        if self.state == ParserState::Text && !input.contains(['\x1b', '\u{9b}', '\u{9d}']) {
             return vec![AnsiSegment {
                 text: input.to_string(),
                 style: self.current_style,
@@ -127,25 +128,25 @@ impl AnsiStreamParser {
             let code = ch as u32;
             let state = std::mem::replace(&mut self.state, ParserState::Text);
             match state {
-                ParserState::Text => {
-                    if code == 0x1B {
+                ParserState::Text => match ch {
+                    '\x1b' | '\u{9b}' | '\u{9d}' => {
                         Self::flush_text(&mut segments, &mut current_text, self.current_style);
-                        self.state = ParserState::Escape;
-                    } else {
-                        current_text.push(ch);
+                        self.state = match ch {
+                            '\u{9b}' => ParserState::Csi(String::new()),
+                            '\u{9d}' => ParserState::Osc { escape: false },
+                            _ => ParserState::Escape,
+                        };
                     }
-                }
-                ParserState::Escape => {
-                    if ch == '[' {
-                        self.state = ParserState::Csi(String::new());
-                    } else if ch == ']' {
-                        self.state = ParserState::Osc { escape: false };
-                    } else if code == 0x1B {
-                        self.state = ParserState::Escape;
-                    } else if !(0x20..=0x7E).contains(&code) {
-                        current_text.push(ch);
-                    }
-                }
+                    _ => current_text.push(ch),
+                },
+                ParserState::Escape if ch == '[' => self.state = ParserState::Csi(String::new()),
+                ParserState::Escape if ch == ']' => self.state = ParserState::Osc { escape: false },
+                ParserState::Escape | ParserState::Intermediate => match code {
+                    0x1b => self.state = ParserState::Escape,
+                    0x20..=0x2f => self.state = ParserState::Intermediate,
+                    0x30..=0x7e => {}
+                    _ => current_text.push(ch),
+                },
                 ParserState::Osc { escape } => match ch {
                     '\x07' | '\u{9c}' => {}
                     '\\' if escape => {}
@@ -206,24 +207,15 @@ impl AnsiStreamParser {
     }
 
     fn apply_sgr(&mut self, raw: &str) {
-        if raw.is_empty() {
-            self.current_style = AnsiStyle::PLAIN;
-            return;
-        }
-        let codes: Vec<i32> = raw
-            .split(';')
-            .map(|part| {
-                if part.is_empty() {
-                    0
-                } else {
-                    part.parse::<i32>().unwrap_or(-1)
-                }
-            })
-            .collect();
-
-        let mut i = 0;
-        while i < codes.len() {
-            let code = codes[i];
+        let mut codes = raw.split(';').map(|part| {
+            if part.is_empty() {
+                Some(0)
+            } else {
+                part.parse::<u8>().ok()
+            }
+        });
+        while let Some(item) = codes.next() {
+            let Some(code) = item else { continue };
             match code {
                 0 => self.current_style = AnsiStyle::PLAIN,
                 1 => self.current_style.bold = true,
@@ -232,39 +224,66 @@ impl AnsiStreamParser {
                     self.current_style.bold = false;
                     self.current_style.dim = false;
                 }
-                30..=37 => self.current_style.foreground = Self::palette_color(code - 30),
+                30..=37 => {
+                    self.current_style.foreground = Some(Self::PALETTE[usize::from(code - 30)]);
+                }
                 39 => self.current_style.foreground = None,
-                90..=97 => self.current_style.foreground = Self::palette_color(code - 90 + 8),
-                38 | 48 => {
-                    let is_fg = code == 38;
-                    if i + 1 < codes.len() {
-                        let mode = codes[i + 1];
-                        if mode == 5 && i + 2 < codes.len() {
-                            if is_fg && let Some(c) = Self::palette_color(codes[i + 2]) {
-                                self.current_style.foreground = Some(c);
-                            }
-                            i += 2;
-                        } else if mode == 2 && i + 4 < codes.len() {
-                            i += 4;
+                90..=97 => {
+                    self.current_style.foreground = Some(Self::PALETTE[usize::from(code - 90 + 8)]);
+                }
+                // Consume the entire color group even for unsupported background,
+                // underline and true colors. Components are never independent SGR codes.
+                38 | 48 | 58 => {
+                    let color = match codes.next() {
+                        Some(Some(5)) => {
+                            let Some(Some(index)) = codes.next() else {
+                                continue;
+                            };
+                            Self::PALETTE.get(usize::from(index)).copied()
                         }
+                        Some(Some(2)) => {
+                            if codes.nth(2).is_none() {
+                                break;
+                            }
+                            None
+                        }
+                        _ => continue,
+                    };
+                    if code == 38 {
+                        self.current_style.foreground = color;
                     }
                 }
                 _ => {}
             }
-            i += 1;
         }
-    }
-
-    fn palette_color(index: i32) -> Option<AnsiColor> {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| Self::PALETTE.get(i).copied())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_colors_do_not_turn_components_into_style_changes() {
+        let mut parser = AnsiStreamParser::new();
+        let parts =
+            parser.parse("\x1b[31mred\x1b[38;5;211mplain\x1b[58;2;1;2;31m!\x1b[48;2;1;31m?");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].style.foreground, Some(AnsiColor::Red));
+        assert_eq!(parts[1].text, "plain!?");
+        assert_eq!(parts[1].style, AnsiStyle::PLAIN);
+    }
+
+    #[test]
+    fn split_charset_and_c1_hyperlinks_preserve_source_locations() {
+        let mut parser = AnsiStreamParser::new();
+        assert_eq!(parser.parse("\x1b("), []);
+        assert_eq!(parser.parse("B\u{9d}8;;file:///tmp/file.c"), []);
+        let parts = parser.parse("\u{9c}\u{9b}31mfile.c\u{9d}8;;\u{9c}:12");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "file.c:12");
+        assert_eq!(parts[0].style.foreground, Some(AnsiColor::Red));
+    }
 
     #[test]
     fn split_hyperlinks_keep_the_label_and_malformed_sequences_recover() {
