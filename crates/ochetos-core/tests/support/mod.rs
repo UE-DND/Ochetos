@@ -321,7 +321,12 @@ fn main() {
             }
             return;
         }
-        if args.iter().any(|a| a == "--write" || a == "-w" || a == "--download" || a == "-d") {
+        if let Some(write) = args.iter().position(|a| a == "--write" || a == "-w" || a == "--download" || a == "-d") {
+            if let Some(path) = std::env::var_os("MOCK_CAPTURE_BIN") {
+                let output = PathBuf::from(path);
+                fs::copy(&args[write + 1], &output).unwrap();
+                fs::write(output.with_extension("address"), &args[write + 2]).unwrap();
+            }
             if std::env::var_os("MOCK_VERIFY_ERROR").is_some() {
                 println!("Download verified successfully");
                 eprintln!("Error : verification error");

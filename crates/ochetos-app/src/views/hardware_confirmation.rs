@@ -1,7 +1,7 @@
 use crate::theme::mono_font_family;
 use crate::theme::type_scale;
 use crate::ui;
-use crate::workspace::{PendingHardwareConfirmation, PendingSafetyAction, Workspace};
+use crate::workspace::{PendingFirmware, Workspace};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Cancel, Confirm, DialogFooter};
@@ -15,6 +15,7 @@ use ochetos_core::cube_cli::ChipConnection;
 use ochetos_core::l10n;
 use ochetos_core::stm32_workflow::{ConfirmedTarget, WorkflowAction};
 
+/// Confirms the identified target and, for BIN input, its load address.
 pub struct HardwareConfirmationModal {
     ws: Entity<Workspace>,
     addr_input: Entity<InputState>,
@@ -29,37 +30,32 @@ impl HardwareConfirmationModal {
             .read(cx)
             .pending_confirmation
             .as_ref()
-            .is_some_and(|p| p.require_bin_address)
+            .and_then(|p| p.firmware.as_ref())
+            .is_some_and(|f| f.starts.is_some())
         {
             self.addr_input
                 .update(cx, |input, cx| input.focus(window, cx));
         }
     }
 
+    /// Binds the editable address to this confirmation only.
     pub fn new(ws: Entity<Workspace>, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let addr_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(l10n::tr("sheet.binary.placeholder"))
         });
-        let ws_sub = ws.clone();
-        let sub_input = cx.subscribe(&addr_input, move |_, input_ent, ev, cx| {
+        let sub_input = cx.subscribe(&addr_input, |this, input_ent, ev, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = input_ent.read(cx).value().to_string();
-                ws_sub.update(cx, |w, cx| {
-                    if let Some(ref mut pending) = w.pending_confirmation {
-                        pending.address_input = text;
-                        pending.error = if pending.require_bin_address
-                            && PendingHardwareConfirmation::parse_hex_address(
-                                &pending.address_input,
-                            )
-                            .is_none()
-                        {
-                            Some(l10n::tr("sheet.binary.invalidAddress"))
-                        } else {
-                            None
-                        };
+                this.ws.update(cx, |w, _| {
+                    if let Some(firmware) = w
+                        .pending_confirmation
+                        .as_mut()
+                        .and_then(|p| p.firmware.as_mut())
+                    {
+                        firmware.address_input = text;
                     }
-                    cx.notify();
                 });
+                cx.notify();
             }
         });
         let sub_ws = cx.observe(&ws, |_, _, cx| cx.notify());
@@ -78,10 +74,14 @@ pub(super) fn confirm_pending_hardware(ws: &Entity<Workspace>, erase: bool, cx: 
         let Some(pending) = w.pending_confirmation.as_ref() else {
             return false;
         };
-        if matches!(pending.action, PendingSafetyAction::EraseFlash) != erase {
+        if pending.firmware.is_none() != erase {
             return false;
         }
-        let Ok(addr) = pending.resolved_address() else {
+        let Ok(addr) = pending
+            .firmware
+            .as_ref()
+            .map_or(Ok(None), PendingFirmware::resolved_address)
+        else {
             return false;
         };
         let Some(confirmed_state) = w.pending_confirmation.take() else {
@@ -89,15 +89,21 @@ pub(super) fn confirm_pending_hardware(ws: &Entity<Workspace>, erase: bool, cx: 
         };
         let confirmed = ConfirmedTarget {
             connection: confirmed_state.connection.clone(),
-            chip: confirmed_state.chip.clone(),
+            chip: confirmed_state.chip,
         };
-        let action = match confirmed_state.action {
-            PendingSafetyAction::FlashFile { file, standalone } => WorkflowAction::Flash {
-                file,
-                address: addr,
-                standalone,
+        let action = match confirmed_state.firmware {
+            Some(firmware) => match firmware.input.into_image(addr) {
+                Ok(image) => WorkflowAction::Flash {
+                    file: firmware.file,
+                    image: image.into(),
+                    standalone: firmware.standalone,
+                },
+                Err(err) => {
+                    w.report_error(err, cx);
+                    return true;
+                }
             },
-            PendingSafetyAction::EraseFlash => WorkflowAction::EraseFlash,
+            None => WorkflowAction::EraseFlash,
         };
         w.run_workflow(
             confirmed_state.target,
@@ -113,14 +119,18 @@ pub(super) fn confirm_pending_hardware(ws: &Entity<Workspace>, erase: bool, cx: 
 
 impl Render for HardwareConfirmationModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let Some(pending) = self.ws.read(cx).pending_confirmation.clone() else {
+        let Some(pending) = self.ws.read(cx).pending_confirmation.as_ref() else {
             return div().into_any_element();
         };
 
-        let is_erase = matches!(pending.action, PendingSafetyAction::EraseFlash);
-        let valid_addr = pending.resolved_address().is_ok();
+        let firmware = pending.firmware.as_ref();
+        let is_erase = firmware.is_none();
+        let binary = firmware.filter(|f| f.starts.is_some());
+        let needs_address = binary.is_some();
+        let error = binary.and_then(|f| f.resolved_address().err());
+        let show_error =
+            error.is_some() && binary.is_some_and(|f| !f.address_input.trim().is_empty());
         let addr_input = self.addr_input.clone();
-        let ws_fill = self.ws.clone();
         let ws_confirm = self.ws.clone();
 
         let target_label = format!(
@@ -133,12 +143,7 @@ impl Render for HardwareConfirmationModal {
             pending.chip.title(),
             pending.chip.details()
         );
-        let file_label = match &pending.action {
-            PendingSafetyAction::FlashFile { file, .. } => {
-                Some(file.to_string_lossy().into_owned())
-            }
-            PendingSafetyAction::EraseFlash => None,
-        };
+        let file_label = firmware.map(|f| f.file.display().to_string());
 
         // Erasing requires activation of this button, never the dialog's default action.
         let confirm_btn = if is_erase {
@@ -154,7 +159,7 @@ impl Render for HardwareConfirmationModal {
                 .label(l10n::tr("action.flashFirmware"))
         }
         .small()
-        .disabled(!valid_addr);
+        .disabled(error.is_some());
 
         v_flex()
             .gap(px(12.))
@@ -168,7 +173,7 @@ impl Render for HardwareConfirmationModal {
                 d.child(Alert::error("hw-erase-warn", l10n::tr("sheet.erase.description")).small())
             })
             .when_some(file_label, |d, f| d.child(ui::mono_box(f, cx)))
-            .when(pending.require_bin_address, |d| {
+            .when(needs_address, |d| {
                 d.child(
                     v_flex()
                         .gap(px(4.))
@@ -188,27 +193,22 @@ impl Render for HardwareConfirmationModal {
                                         .label(l10n::tr("sheet.binary.fillDefaultAddress"))
                                         .on_click(move |_, window, cx| {
                                             addr_input.update(cx, |st, cx| {
-                                                st.set_value("0x08000000", window, cx);
-                                            });
-                                            ws_fill.update(cx, |w, cx| {
-                                                if let Some(ref mut p) = w.pending_confirmation {
-                                                    p.address_input = "0x08000000".into();
-                                                    p.error = None;
-                                                }
-                                                cx.notify();
+                                                st.replace_all("0x08000000", window, cx);
+                                                st.focus(window, cx);
                                             });
                                         }),
                                 ),
                         )
                         .child(
                             Input::new(&self.addr_input)
+                                .id("hw-bin-address")
                                 .aria_label(l10n::tr("sheet.binary.addressLabel"))
                                 .small()
                                 .font_family(mono_font_family())
-                                .when(!valid_addr, |i| i.border_color(cx.theme().danger)),
+                                .when(show_error, |i| i.border_color(cx.theme().danger)),
                         )
-                        .when_some(pending.error.clone(), |d, err| {
-                            d.child(Alert::error("hw-addr-error", err).small())
+                        .when_some(error.filter(|_| show_error), |d, err| {
+                            d.child(Alert::error("hw-addr-error", err.to_string()).small())
                         }),
                 )
             })

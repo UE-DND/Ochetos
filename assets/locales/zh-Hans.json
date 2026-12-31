@@ -485,6 +485,8 @@
   "sheet.binary.addressLabel": "BIN 加载地址",
   "sheet.binary.fillDefaultAddress": "填入 0x08000000",
   "sheet.binary.invalidAddress": "请输入 32 位十六进制地址，例如 0x08000000。",
+  "sheet.binary.onlyStart": "文件大小与内部 Flash 容量相同，请使用起始地址 {0}。",
+  "sheet.binary.outOfRange": "请输入 {0} 至 {1} 之间的起始地址，以便将整个文件写入 Flash。",
   "sheet.binary.placeholder": "例如 0x08000000",
   "sheet.erase.description": "目标芯片内部 Flash 中的所有固件和数据都将被擦除。此操作无法撤销。",
   "sheet.erase.title": "擦除内部 Flash？",

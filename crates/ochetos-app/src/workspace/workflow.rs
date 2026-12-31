@@ -1,12 +1,11 @@
 use super::{
-    CancelToken, ChipConnection, ChipInformation, ChipReadStatus, ConfirmedTarget, Context,
-    CubeCLI, CubeProgrammer, DFUDevice, DeviceDiscovery, FlashMethod, HardwareSelectionState,
-    LineKind, OchetosError, Page, PathBuf, PendingHardwareConfirmation, PendingSafetyAction,
+    CancelToken, ChipConnection, ChipReadStatus, ConfirmedTarget, Context, CubeCLI, CubeProgrammer,
+    DFUDevice, DeviceDiscovery, FirmwareInput, FlashMethod, HardwareSelectionState, LineKind,
+    OchetosError, Page, PathBuf, PendingFirmware, PendingHardwareConfirmation, PendingSafetyAction,
     Result, STLinkProbe, STM32Workflow, SerialDevice, Target, Uuid, WorkflowAction,
     WorkflowContext, WorkflowEvent, WorkflowInteraction, WorkflowOutcome, WorkflowStage, Workspace,
     WorkspaceEventTx, l10n, select_connection_from_inventory, theme, uart_port,
 };
-use ochetos_core::firmware_image::FirmwareInput;
 
 impl Workspace {
     fn check_connection(
@@ -201,8 +200,10 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Release the pending snapshot and resume deferred project discovery.
     pub fn dismiss_confirmation(&mut self, cx: &mut Context<'_, Self>) {
         if self.pending_confirmation.take().is_some() {
+            self.discover_if_ready(cx);
             cx.notify();
         }
     }
@@ -222,6 +223,8 @@ impl Workspace {
             cx.notify();
         }
     }
+
+    /// Prepare the firmware and identify the chip before asking for confirmation.
     pub fn request_confirmed_safety_action(
         &mut self,
         target: impl Into<Target>,
@@ -260,28 +263,59 @@ impl Workspace {
         if let Some(err) = uart_port(&conn).and_then(|port| self.port_conflict(port)) {
             return self.report_error(err, cx);
         }
-        let (task_id, cancel) = self.start_task(
-            l10n::tr("status.readingChip"),
-            Some(WorkflowStage::ReadingChip),
-            false,
-        );
+        let stage = match action {
+            PendingSafetyAction::FlashFile { .. } => WorkflowStage::CheckingFirmware,
+            PendingSafetyAction::EraseFlash => WorkflowStage::ReadingChip,
+        };
+        let (task_id, cancel) = self.start_task(l10n::tr("status.preparing"), Some(stage), false);
         if let Some(task) = &mut self.active_task {
             task.owner = Some(target);
             task.uart_port = uart_port(&conn).map(str::to_owned);
         }
-        let log = ochetos_core::command_runner::noop_log();
+        let tx = self.event_tx.clone();
         self.spawn_thread(
             move || {
-                CubeProgrammer::new(cli)
-                    .identify_target(&conn, &options, &cancel, &log)
-                    .and_then(|chip| {
+                cancel.check()?;
+                let snapshot = match action {
+                    PendingSafetyAction::FlashFile { file, standalone } => {
+                        let input = FirmwareInput::read(&file, standalone)?;
                         cancel.check()?;
-                        Ok((conn, chip))
-                    })
+                        tx.post(move |w, _| {
+                            w.handle_workflow_event(
+                                task_id,
+                                target,
+                                WorkflowEvent::Stage(WorkflowStage::ReadingChip),
+                            );
+                        });
+                        Some((file, standalone, input))
+                    }
+                    PendingSafetyAction::EraseFlash => None,
+                };
+                let chip = CubeProgrammer::new(cli).identify_target(
+                    &conn,
+                    &options,
+                    &cancel,
+                    &ochetos_core::command_runner::noop_log(),
+                )?;
+                cancel.check()?;
+                let firmware = match snapshot {
+                    Some((file, standalone, input)) => Some(PendingFirmware {
+                        starts: input.check_target(chip.flash_bytes)?,
+                        input,
+                        file,
+                        standalone,
+                        address_input: String::new(),
+                    }),
+                    None => None,
+                };
+                Ok(PendingHardwareConfirmation {
+                    target,
+                    connection: conn,
+                    chip,
+                    firmware,
+                })
             },
-            move |w, result, cx| {
-                w.finish_safety_identification(task_id, target, action, result, cx);
-            },
+            move |w, result, cx| w.finish_safety_identification(task_id, result, cx),
         );
         cx.notify();
     }
@@ -406,50 +440,23 @@ impl Workspace {
     fn finish_safety_identification(
         &mut self,
         task_id: Uuid,
-        target: Target,
-        action: PendingSafetyAction,
-        result: Result<(ChipConnection, ChipInformation)>,
+        result: Result<PendingHardwareConfirmation>,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(task) = self.active_task.as_ref().filter(|t| t.id == task_id) else {
+        let Some(task) = self.active_task.take_if(|task| task.id == task_id) else {
             return;
         };
-        let cancelled = task.cancel.is_cancelled();
-        self.active_task = None;
-        if cancelled {
-            return;
-        }
-        match result {
-            Ok((connection, chip)) => {
-                let check = self
-                    .resolve_connection(target)
-                    .and_then(|(selected, _)| Self::check_connection(&selected, Some(&connection)));
-                if let Err(error) = check {
-                    return self.report_error(error, cx);
-                }
-                let require_bin_address = matches!(
-                    &action,
-                    PendingSafetyAction::FlashFile { file, standalone }
-                        if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin"))
-                            // A measured CMake executable already supplied its own addresses.
-                            && (*standalone || !matches!(target, Target::Project(id)
-                                if self.project(id).and_then(|p| p.last_artifact.as_ref())
-                                    .is_some_and(|a| a.path == *file && a.usage.is_some())))
-                );
-                self.pending_confirmation = Some(PendingHardwareConfirmation {
-                    target,
-                    action,
-                    connection,
-                    chip,
-                    require_bin_address,
-                    address_input: String::new(),
-                    error: None,
-                });
-            }
-            Err(err) => {
-                self.report_error(err, cx);
+        if !task.cancel.is_cancelled() {
+            match result.and_then(|pending| {
+                let (selected, _) = self.resolve_connection(pending.target)?;
+                Self::check_connection(&selected, Some(&pending.connection))?;
+                Ok(pending)
+            }) {
+                Ok(pending) => self.pending_confirmation = Some(pending),
+                Err(err) => self.report_error(err, cx),
             }
         }
+        self.discover_if_ready(cx);
     }
 }
 struct HostInteraction {
@@ -510,11 +517,10 @@ impl WorkflowInteraction for HostInteraction {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ProjectState;
+    use super::super::{ChipInformation, ProjectState};
     use super::{
-        ChipConnection, ChipInformation, FlashMethod, OchetosError, Page, PendingSafetyAction,
-        SerialDevice, Target, Uuid, WorkflowAction, WorkflowEvent, WorkflowOutcome, WorkflowStage,
-        Workspace, l10n,
+        ChipConnection, FlashMethod, OchetosError, Page, SerialDevice, Target, Uuid,
+        WorkflowAction, WorkflowEvent, WorkflowOutcome, WorkflowStage, Workspace, l10n,
     };
     use crate::preferences::{PreferencesStore, ProjectPreferences, StoredProjectEntry};
     use gpui_kit::{AppContext, TestAppContext};
@@ -634,12 +640,9 @@ mod tests {
             w.active_task = None;
             w.pending_confirmation = Some(super::PendingHardwareConfirmation {
                 target: Target::Flash,
-                action: PendingSafetyAction::EraseFlash,
+                firmware: None,
                 connection: ChipConnection::Uart(device),
                 chip,
-                require_bin_address: false,
-                address_input: String::new(),
-                error: None,
             });
             assert!(is_reserved(w.port_conflict("COM3")));
             w.dismiss_confirmation(cx);

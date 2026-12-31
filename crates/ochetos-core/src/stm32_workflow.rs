@@ -6,7 +6,8 @@ use crate::firmware::FirmwareUsage;
 use crate::firmware_image::FirmwareImage;
 use crate::l10n;
 use crate::project::{FlashMethod, FlashOptions, ProjectConfiguration};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// High-level workflow action executed by [`STM32Workflow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,9 +19,13 @@ pub enum WorkflowAction {
     ResetTarget,
     EraseFlash,
     DumpFlash(PathBuf),
+    /// Program an immutable snapshot. The path is used only for reporting.
     Flash {
+        /// Original path for the selected-image event.
         file: PathBuf,
-        address: Option<u64>,
+        /// Validated firmware including the explicit address for raw BIN.
+        image: Arc<FirmwareImage>,
+        /// Standalone files always require a confirmed target.
         standalone: bool,
     },
 }
@@ -170,6 +175,8 @@ impl STM32Workflow {
         }
     }
 
+    /// Run one workflow action, reporting stages and partial programming progress.
+    /// Standalone programming and erase require a previously confirmed target.
     pub fn execute(
         &self,
         action: WorkflowAction,
@@ -197,7 +204,7 @@ impl STM32Workflow {
         let outcome = match action {
             WorkflowAction::Flash {
                 file,
-                address,
+                image,
                 standalone,
             } => {
                 interaction.check_tools(false, true, cancel)?;
@@ -205,17 +212,12 @@ impl STM32Workflow {
                 cancel.check()?;
                 interaction.receive(WorkflowEvent::ToolsReady);
                 interaction.receive(WorkflowEvent::SelectedImage {
-                    path: file.clone(),
-                    address,
+                    path: file,
+                    address: image.raw_binary().map(|seg| seg.address),
                     standalone,
                 });
                 cancel.check()?;
                 interaction.receive(WorkflowEvent::Stage(WorkflowStage::CheckingFirmware));
-                let image = if standalone {
-                    FirmwareImage::from_file(&file, address)?
-                } else {
-                    FirmwareImage::from_build(&file, address)?
-                };
                 self.flash_image(&image, &target, interaction, cancel, log)
                     .map(|()| WorkflowOutcome::Flashed)
             }
@@ -232,49 +234,6 @@ impl STM32Workflow {
             }
         };
 
-        if let Err(ref err) = outcome
-            && let Some(progress) = err.flash_progress()
-        {
-            interaction.receive(WorkflowEvent::FlashProgress(progress));
-        }
-        outcome
-    }
-
-    /// Programs a pre-loaded [`FirmwareImage`] without re-reading the file from disk.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors execute() parameters plus pre-loaded image"
-    )]
-    pub fn execute_flash_image(
-        &self,
-        path: &Path,
-        image: &FirmwareImage,
-        standalone: bool,
-        context: &WorkflowContext,
-        interaction: &dyn WorkflowInteraction,
-        cancel: &CancelToken,
-        log: &ToolLog,
-    ) -> Result<WorkflowOutcome> {
-        cancel.check()?;
-        context.configuration.validate()?;
-        if standalone && context.confirmed_target.is_none() {
-            return Err(OchetosError::coded(
-                ErrorCode::ConfirmRequired,
-                "error.confirmRequired",
-            ));
-        }
-        interaction.check_tools(false, true, cancel)?;
-        let target = Self::flash_target(context, interaction)?;
-        cancel.check()?;
-        interaction.receive(WorkflowEvent::ToolsReady);
-        interaction.receive(WorkflowEvent::SelectedImage {
-            path: path.to_path_buf(),
-            address: image.raw_binary().map(|seg| seg.address),
-            standalone,
-        });
-        let outcome = self
-            .flash_image(image, &target, interaction, cancel, log)
-            .map(|()| WorkflowOutcome::Flashed);
         if let Err(ref err) = outcome
             && let Some(progress) = err.flash_progress()
         {

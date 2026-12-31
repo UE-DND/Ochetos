@@ -614,10 +614,13 @@ pub fn project(
                 configure_fresh: false,
             };
             let logs = StreamLogs::new(mode, global.quiet, false, Some(state.clone()));
-            let flash_result = STM32Workflow::new().execute_flash_image(
-                &elf,
-                &image,
-                false,
+            let image = Arc::new(image);
+            let flash_result = STM32Workflow::new().execute(
+                WorkflowAction::Flash {
+                    file: elf.clone(),
+                    image: image.clone(),
+                    standalone: false,
+                },
                 &ctx,
                 &interaction,
                 cancel,
@@ -796,10 +799,13 @@ pub fn flash(
                 configure_fresh: false,
             };
             let logs = StreamLogs::new(mode, global.quiet, false, Some(state.clone()));
-            let flash_res = STM32Workflow::new().execute_flash_image(
-                &file,
-                &image,
-                true,
+            let image = Arc::new(image);
+            let flash_res = STM32Workflow::new().execute(
+                WorkflowAction::Flash {
+                    file: file.clone(),
+                    image: image.clone(),
+                    standalone: true,
+                },
                 &ctx,
                 &interaction,
                 cancel,

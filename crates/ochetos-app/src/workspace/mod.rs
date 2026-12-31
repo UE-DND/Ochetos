@@ -22,6 +22,7 @@ use ochetos_core::cube_cli::{
 use ochetos_core::cube_installation::CubeInstallation;
 use ochetos_core::error::{FlashProgress, OchetosError, Result};
 use ochetos_core::firmware::FirmwareUsage;
+use ochetos_core::firmware_image::{FirmwareImage, FirmwareInput};
 use ochetos_core::hardware::{
     ChipReadStatus, ChipReadings, DFUDevice, DeviceDiscovery, DeviceMonitor, STLinkProbe,
     SerialDevice,
@@ -81,35 +82,65 @@ impl WorkspaceEventTx {
     }
 }
 
+/// A requested operation that must wait for identification and user confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingSafetyAction {
+    /// Load an existing project output or a standalone firmware file.
     FlashFile { file: PathBuf, standalone: bool },
+    /// Erase all data in the identified chip's internal Flash.
     EraseFlash,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The identified target and any firmware awaiting explicit confirmation.
 pub struct PendingHardwareConfirmation {
+    /// Workspace target that initiated the request.
     pub target: Target,
-    pub action: PendingSafetyAction,
+    /// Connection to recheck before dispatching the confirmed action.
     pub connection: ChipConnection,
+    /// Chip identity and capacity shown in the dialog.
     pub chip: ChipInformation,
-    pub require_bin_address: bool,
-    pub address_input: String,
-    pub error: Option<String>,
+    /// Absent only when confirming a mass erase.
+    pub firmware: Option<PendingFirmware>,
 }
 
-impl PendingHardwareConfirmation {
-    pub fn parse_hex_address(input: &str) -> Option<u64> {
-        ochetos_core::firmware_image::FirmwareImage::parse_load_address(input)
-    }
+/// A validated file snapshot and any remaining input needed to program it.
+pub struct PendingFirmware {
+    /// Display path retained for confirmation and logging only.
+    pub file: PathBuf,
+    /// Whether the user supplied this file independently of the project build.
+    pub standalone: bool,
+    /// The bytes used for both validation and programming.
+    pub input: FirmwareInput,
+    /// Inclusive BIN start addresses that leave room for the entire payload.
+    pub starts: Option<std::ops::RangeInclusive<u64>>,
+    /// Uncommitted text from the BIN address field.
+    pub address_input: String,
+}
 
+impl PendingFirmware {
+    /// Check the full BIN payload against Flash before enabling confirmation.
     pub fn resolved_address(&self) -> Result<Option<u64>> {
-        if !self.require_bin_address {
+        let Some(starts) = &self.starts else {
             return Ok(None);
+        };
+        let address = FirmwareImage::parse_load_address(&self.address_input)
+            .ok_or_else(|| OchetosError::tr("sheet.binary.invalidAddress"))?;
+        if !starts.contains(&address) {
+            if starts.start() == starts.end() {
+                return Err(OchetosError::tr_args(
+                    "sheet.binary.onlyStart",
+                    &[&format!("0x{:08X}", starts.start())],
+                ));
+            }
+            return Err(OchetosError::tr_args(
+                "sheet.binary.outOfRange",
+                &[
+                    &format!("0x{:08X}", starts.start()),
+                    &format!("0x{:08X}", starts.end()),
+                ],
+            ));
         }
-        Self::parse_hex_address(&self.address_input)
-            .map(Some)
-            .ok_or_else(|| OchetosError::msg(l10n::tr("core.image.missingBinaryAddress")))
+        Ok(Some(address))
     }
 }
 
@@ -984,33 +1015,23 @@ mod tests {
     use ochetos_core::cube_cli::OptionByteEntry;
 
     #[test]
-    fn bin_load_address_validation_enforces_32bit_hex_bounds() {
-        for invalid in ["", "0x", "0x+1", "0x1_00", "0x１２", "0x000000000"] {
-            assert_eq!(
-                PendingHardwareConfirmation::parse_hex_address(invalid),
-                None
-            );
-        }
+    fn a_full_flash_bin_requires_the_only_possible_start_address() {
+        let input = FirmwareInput::Binary(vec![0xff; 1024]);
+        let mut firmware = PendingFirmware {
+            starts: input.check_target(Some(1024)).unwrap(),
+            file: "full.bin".into(),
+            input,
+            standalone: true,
+            address_input: String::new(),
+        };
+        assert!(firmware.resolved_address().is_err());
+        firmware.address_input = "0x08000001".into();
         assert_eq!(
-            PendingHardwareConfirmation::parse_hex_address("0x08000000"),
-            Some(0x0800_0000)
+            firmware.resolved_address().unwrap_err().to_string(),
+            l10n::tr_args("sheet.binary.onlyStart", &["0x08000000"])
         );
-        assert_eq!(
-            PendingHardwareConfirmation::parse_hex_address("0X08010000"),
-            Some(0x0801_0000)
-        );
-        assert_eq!(
-            PendingHardwareConfirmation::parse_hex_address("08000000"),
-            None
-        );
-        assert_eq!(
-            PendingHardwareConfirmation::parse_hex_address("0x100000000"),
-            None
-        );
-        assert_eq!(
-            PendingHardwareConfirmation::parse_hex_address("not_hex"),
-            None
-        );
+        firmware.address_input = "0x08000000".into();
+        assert_eq!(firmware.resolved_address().unwrap(), Some(0x0800_0000));
     }
 
     #[test]

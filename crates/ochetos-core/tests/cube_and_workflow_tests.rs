@@ -8,6 +8,7 @@ use ochetos_core::cube_cli::{
     ChipConnection, ChipInformation, CubeCLI, CubeProgrammer, OptionBytesInfo,
 };
 use ochetos_core::firmware::FirmwareUsage;
+use ochetos_core::firmware_image::FirmwareImage;
 use ochetos_core::hardware::STLinkProbe;
 use ochetos_core::project::{CMakeSettings, FlashMethod, FlashOptions, ProjectConfiguration};
 use ochetos_core::stm32_workflow::{
@@ -19,6 +20,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -511,10 +513,11 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
 
     let bin_file = tmp.0.join("standalone.bin");
     fs::write(&bin_file, minimal_bin()).unwrap();
+    let snapshot = Arc::new(FirmwareImage::from_file(&bin_file, Some(0x0800_4000)).unwrap());
     for action in [
         WorkflowAction::Flash {
             file: bin_file.clone(),
-            address: Some(0x0800_0000),
+            image: snapshot.clone(),
             standalone: true,
         },
         WorkflowAction::EraseFlash,
@@ -553,7 +556,7 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
             .execute(
                 WorkflowAction::Flash {
                     file: path.clone(),
-                    address: None,
+                    image: Arc::new(FirmwareImage::from_build(&path, None).unwrap()),
                     standalone: false,
                 },
                 &ctx_confirmed,
@@ -566,19 +569,7 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
     );
     // Confirmation alone must never supply a default address for raw bytes.
     for address in [None, Some(0x1_0000_0000)] {
-        let err = workflow
-            .execute(
-                WorkflowAction::Flash {
-                    file: bin_file.clone(),
-                    address,
-                    standalone: true,
-                },
-                &ctx_confirmed,
-                &interaction,
-                &cancel,
-                &log,
-            )
-            .unwrap_err();
+        let err = FirmwareImage::from_file(&bin_file, address).unwrap_err();
         assert_eq!(
             err.to_string(),
             ochetos_core::l10n::tr("core.image.missingBinaryAddress")
@@ -607,7 +598,7 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
         .execute(
             WorkflowAction::Flash {
                 file: bin_file.clone(),
-                address: Some(0x0800_0000),
+                image: snapshot.clone(),
                 standalone: true,
             },
             &failed_ctx,
@@ -624,20 +615,38 @@ fn stm32_workflow_builds_flashes_and_enforces_confirmation_for_standalone_bin_an
         WorkflowEvent::WriteEnded,
         WorkflowEvent::FlashProgress(failed.flash_progress().unwrap())
     ]));
+    // A different file at the same path cannot change the approved payload.
+    let captured = tmp.0.join("programmed.bin");
+    fs::write(&bin_file, [0xff; 64]).unwrap();
+    let capture_ctx = WorkflowContext {
+        cube: Some(support::mock_cube_cli(
+            &cube_home,
+            HashMap::from([(
+                "MOCK_CAPTURE_BIN".into(),
+                captured.to_str().unwrap().to_owned(),
+            )]),
+        )),
+        ..ctx_confirmed
+    };
     let flashed_bin = workflow
         .execute(
             WorkflowAction::Flash {
                 file: bin_file,
-                address: Some(0x0800_0000),
+                image: snapshot,
                 standalone: true,
             },
-            &ctx_confirmed,
+            &capture_ctx,
             &interaction,
             &cancel,
             &log,
         )
         .unwrap();
     assert_eq!(flashed_bin, WorkflowOutcome::Flashed);
+    assert_eq!(fs::read(&captured).unwrap(), minimal_bin());
+    assert_eq!(
+        fs::read_to_string(captured.with_extension("address")).unwrap(),
+        "0x08004000"
+    );
 
     // A parallel cache clean can remove the executable after CMake exits.
     events.borrow_mut().clear();

@@ -129,13 +129,11 @@ impl WorkspaceView {
         let (pending_hw_headline, pending_ob, pending_tc, seq, notice) = {
             let ws = self.workspace.read(cx);
             let headline = ws.pending_confirmation.as_ref().map(|p| {
-                l10n::tr(
-                    if matches!(p.action, crate::workspace::PendingSafetyAction::EraseFlash) {
-                        "sheet.erase.title"
-                    } else {
-                        "sheet.flash.title"
-                    },
-                )
+                l10n::tr(if p.firmware.is_none() {
+                    "sheet.erase.title"
+                } else {
+                    "sheet.flash.title"
+                })
             });
             (
                 headline,
