@@ -381,12 +381,8 @@ impl ConsoleBuffer {
             ),
         };
         let prev_len = text.len();
-        text.push_str(part);
         let part_len = part.len();
-        if text.len() > MAX_LINE_BYTES {
-            text = Self::clamp_row_text(&text);
-            style_runs.clear();
-        } else if part_len > 0 && (!style_runs.is_empty() || !style.is_plain()) {
+        if part_len > 0 && (!style_runs.is_empty() || !style.is_plain()) {
             if style_runs.is_empty() && prev_len > 0 {
                 style_runs.push(AnsiStyleRun {
                     utf8_length: prev_len,
@@ -402,6 +398,42 @@ impl ConsoleBuffer {
                     utf8_length: part_len,
                     style,
                 });
+            }
+        }
+
+        let full_len = prev_len + part_len;
+        if part_len >= MAX_LINE_BYTES && full_len > MAX_LINE_BYTES {
+            // A very large new fragment can replace the entire visible suffix.
+            text = format!(
+                "{GAP_MARKER}{}",
+                utf8_tail(part, MAX_LINE_BYTES - GAP_MARKER.len())
+            );
+        } else {
+            text.push_str(part);
+            if full_len > MAX_LINE_BYTES {
+                text = Self::clamp_row_text(&text);
+            }
+        }
+        if full_len > MAX_LINE_BYTES && !style_runs.is_empty() {
+            let mut removed = full_len - text.len() + GAP_MARKER.len();
+            style_runs.retain_mut(|run| {
+                let drop = removed.min(run.utf8_length);
+                run.utf8_length -= drop;
+                removed -= drop;
+                run.utf8_length > 0
+            });
+            if let Some(first) = style_runs.first_mut()
+                && first.style.is_plain()
+            {
+                first.utf8_length += GAP_MARKER.len();
+            } else {
+                style_runs.insert(
+                    0,
+                    AnsiStyleRun {
+                        utf8_length: GAP_MARKER.len(),
+                        style: AnsiStyle::PLAIN,
+                    },
+                );
             }
         }
 
@@ -551,6 +583,30 @@ mod tests {
         );
         assert_eq!(buffer.transcript(), "one\ntwo\n\nthree\n");
         assert_eq!(buffer.line_count(), 4);
+    }
+
+    #[test]
+    fn clipped_rows_keep_styles_on_multibyte_boundaries() {
+        let mut buffer = ConsoleBuffer::new(ConsoleMode::Serial);
+        let red = AnsiStyle {
+            foreground: Some(crate::AnsiColor::Red),
+            ..AnsiStyle::PLAIN
+        };
+        buffer.append(&"测".repeat(MAX_LINE_BYTES), None, false, red);
+        buffer.append("ok", None, false, AnsiStyle::PLAIN);
+        let line = &buffer.raw_rows().0[0];
+        assert_eq!(line.style_runs.len(), 3);
+        let mut rest = line.text.as_str();
+        for (run, (style, value)) in line.style_runs.iter().zip([
+            (AnsiStyle::PLAIN, "…".into()),
+            (red, "测".repeat((MAX_LINE_BYTES - 5) / 3)),
+            (AnsiStyle::PLAIN, "ok".into()),
+        ]) {
+            let (text, next) = rest.split_at(run.utf8_length);
+            assert_eq!((run.style, text), (style, value.as_str()));
+            rest = next;
+        }
+        assert_eq!(rest, "");
     }
 
     #[test]
