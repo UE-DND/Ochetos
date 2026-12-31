@@ -97,7 +97,7 @@ impl ConsoleInbox {
     }
 }
 
-/// Interpretation mode for newline normalization and severity classification.
+/// Controls severity classification of normalized console rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleMode {
     Build,
@@ -255,24 +255,15 @@ impl ConsoleBuffer {
             self.append_part(GAP_MARKER, true, None, AnsiStyle::PLAIN);
         }
 
-        let mut input = text;
-        if self.mode == ConsoleMode::Build
-            && self.previous_carriage_return
-            && input.as_bytes().first() == Some(&b'\n')
-        {
-            input = &input[1..];
-        }
-        self.previous_carriage_return = text.as_bytes().last() == Some(&b'\r');
-
-        let cr_replacement = if self.mode == ConsoleMode::Build {
-            "\n"
-        } else {
-            ""
-        };
-        let normalized = input.replace("\r\n", "\n").replace('\r', cr_replacement);
-
-        for fragment in normalized.split_inclusive('\n') {
-            let part = fragment.trim_suffix('\n');
+        // Both tools and serial devices can end lines with CR, LF or CRLF.
+        // Remember CR even across read, timestamp and ANSI style boundaries.
+        for fragment in text.split_inclusive(['\r', '\n']) {
+            let paired_lf = self.previous_carriage_return && fragment == "\n";
+            self.previous_carriage_return = fragment.ends_with('\r');
+            if paired_lf {
+                continue;
+            }
+            let part = fragment.trim_end_matches(['\r', '\n']);
             let ends_line = part.len() != fragment.len();
             let stamp = if self.continues_line { None } else { timestamp };
             self.record(stamp, "", part, ends_line);
@@ -547,6 +538,20 @@ impl ConsoleBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_cr_and_split_crlf_keep_row_timestamps_and_blank_lines() {
+        let mut buffer = ConsoleBuffer::new(ConsoleMode::Serial);
+        buffer.append("one\rtwo\r", Some("t1"), false, AnsiStyle::PLAIN);
+        buffer.append("\n\r\nthree\r", Some("t2"), false, AnsiStyle::PLAIN);
+        buffer.append("\n", Some("t3"), false, AnsiStyle::PLAIN);
+        assert_eq!(
+            buffer.timestamped_transcript(),
+            "t1  one\nt1  two\nt2  \nt2  three\n"
+        );
+        assert_eq!(buffer.transcript(), "one\ntwo\n\nthree\n");
+        assert_eq!(buffer.line_count(), 4);
+    }
 
     #[test]
     fn inbox_evicts_whole_characters_when_small_writes_wrap_the_queue() {
