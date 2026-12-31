@@ -12,9 +12,9 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 /// File-backed firmware bytes and their physical load addresses. Gaps are left unwritten.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FirmwareImage {
-    pub segments: Vec<Segment>,
-    pub binary_address: Option<u64>,
-    pub sections: Option<Vec<FirmwareSection>>,
+    segments: Vec<Segment>,
+    binary: bool,
+    sections: Option<Vec<FirmwareSection>>,
     executable_ranges: Option<Vec<Range<u64>>>,
 }
 
@@ -26,6 +26,7 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// Half-open physical byte range occupied by this segment.
     #[must_use]
     pub const fn range(&self) -> Range<u64> {
         self.address..(self.address + self.bytes.len() as u64)
@@ -66,7 +67,132 @@ fn static_ram_bytes(sections: &[FirmwareSection]) -> Option<usize> {
     usize::try_from(total).ok()
 }
 
+/// A file snapshot taken before target identification. Raw BIN has no implied address.
+#[derive(Debug)]
+pub enum FirmwareInput {
+    /// An ELF or Intel HEX image with its own load addresses.
+    Addressed(FirmwareImage),
+    /// Raw bytes awaiting an explicit 32-bit load address.
+    Binary(Vec<u8>),
+}
+
+impl FirmwareInput {
+    /// Whether a standalone file has a supported extension.
+    #[must_use]
+    pub fn supports(path: &Path) -> bool {
+        path.extension().is_some_and(|ext| {
+            ["elf", "axf", "out", "hex", "bin"]
+                .iter()
+                .any(|fmt| ext.eq_ignore_ascii_case(fmt))
+        })
+    }
+
+    /// Reads once and parses the exact bytes that the user will confirm.
+    /// Only `CMake` outputs may override the suffix with ELF magic.
+    pub fn read(path: &Path, standalone: bool) -> Result<Self> {
+        if standalone && !Self::supports(path) {
+            return Err(OchetosError::coded(
+                ErrorCode::InvalidConfig,
+                "core.image.unsupportedFormat",
+            ));
+        }
+        let data = read_firmware_bytes(path, None, || {
+            if standalone {
+                OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile")
+            } else {
+                OchetosError::coded_args(
+                    ErrorCode::Io,
+                    "core.image.buildUnavailable",
+                    &[&path.display().to_string()],
+                )
+            }
+        })?;
+        let format = if !standalone && data.starts_with(b"\x7fELF") {
+            "elf"
+        } else {
+            path.extension().and_then(|s| s.to_str()).unwrap_or("elf")
+        };
+        if format.eq_ignore_ascii_case("bin") {
+            Ok(Self::Binary(data))
+        } else {
+            FirmwareImage::from_bytes(&data, format, None).map(Self::Addressed)
+        }
+    }
+
+    /// Checks the target and returns the inclusive range of valid BIN start addresses.
+    /// An addressed image needs no user-supplied address.
+    pub fn check_target(
+        &self,
+        capacity: Option<usize>,
+    ) -> Result<Option<std::ops::RangeInclusive<u64>>> {
+        match self {
+            Self::Addressed(image) => {
+                image.validate_internal_flash(capacity)?;
+                Ok(None)
+            }
+            Self::Binary(data) => {
+                let flash = FirmwareImage::internal_flash(capacity)?;
+                let len = data.len() as u64;
+                if len == 0 || len > MAX_FIRMWARE_FILE_BYTES {
+                    return Err(OchetosError::coded(
+                        ErrorCode::InvalidConfig,
+                        "core.image.invalidFile",
+                    ));
+                }
+                if len > flash.end - flash.start {
+                    return Err(OchetosError::coded_args(
+                        ErrorCode::InvalidConfig,
+                        "core.image.binaryTooLarge",
+                        &[&len.to_string(), &(flash.end - flash.start).to_string()],
+                    ));
+                }
+                Ok(Some(flash.start..=flash.end - len))
+            }
+        }
+    }
+
+    /// Consumes the snapshot without reopening the source or copying the BIN payload.
+    pub fn into_image(self, address: Option<u64>) -> Result<FirmwareImage> {
+        match self {
+            Self::Addressed(image) => Ok(image),
+            Self::Binary(data) => FirmwareImage::from_binary(data, address),
+        }
+    }
+}
+
+/// Bounds snapshots from both file selection and programmer uploads before allocation.
+pub(crate) fn read_firmware_bytes(
+    path: &Path,
+    expected_bytes: Option<usize>,
+    unavailable: impl Fn() -> OchetosError,
+) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => unavailable(),
+        _ => err.into(),
+    })?;
+    if !meta.is_file() || meta.len() == 0 || expected_bytes.is_some_and(|n| n as u64 != meta.len())
+    {
+        return Err(unavailable());
+    }
+    if meta.len() > MAX_FIRMWARE_FILE_BYTES {
+        return Err(OchetosError::coded(
+            ErrorCode::InvalidConfig,
+            "core.image.invalidFile",
+        ));
+    }
+    // A concurrent rebuild can change the file between metadata and EOF.
+    let mut data = Vec::with_capacity(meta.len() as usize + 1);
+    std::fs::File::open(path)?
+        .take(meta.len() + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 != meta.len() {
+        return Err(unavailable());
+    }
+    Ok(data)
+}
+
 impl FirmwareImage {
+    /// First byte of the standard STM32 internal Flash mapping.
     pub const STANDARD_FLASH_START: u64 = 0x0800_0000;
 
     /// Parses a `0x`-prefixed 32-bit hexadecimal load address.
@@ -85,59 +211,41 @@ impl FirmwareImage {
         u32::from_str_radix(hex_digits, 16).ok().map(u64::from)
     }
 
-    /// Loads and parses a firmware file (`.elf`, `.axf`, `.out`, `.hex`, or `.bin`).
+    /// Loads a standalone file, requiring an explicit address for raw BIN.
     pub fn from_file(path: &Path, binary_address: Option<u64>) -> Result<Self> {
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let data = Self::read_file(path, || {
-            OchetosError::coded(ErrorCode::InvalidConfig, "core.image.invalidFile")
-        })?;
-        Self::from_bytes(&data, ext, binary_address)
+        FirmwareInput::read(path, true)?.into_image(binary_address)
     }
 
-    /// Reads a `CMake` executable. ELF targets can have any suffix, including none.
-    /// Converted HEX and raw BIN outputs retain their normal address requirements.
+    /// Reads a `CMake` executable, recognizing ELF even when it has an arbitrary suffix.
     pub fn from_build(path: &Path, binary_address: Option<u64>) -> Result<Self> {
-        let data = Self::read_file(path, || {
-            OchetosError::coded_args(
-                ErrorCode::Io,
-                "core.image.buildUnavailable",
-                &[&path.display().to_string()],
-            )
-        })?;
-        let format = if data.starts_with(b"\x7fELF") {
-            "elf"
-        } else {
-            path.extension().and_then(|s| s.to_str()).unwrap_or("elf")
-        };
-        Self::from_bytes(&data, format, binary_address)
+        FirmwareInput::read(path, false)?.into_image(binary_address)
     }
 
-    fn read_file(path: &Path, unavailable: impl Fn() -> OchetosError) -> Result<Vec<u8>> {
-        let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => unavailable(),
-            _ => err.into(),
-        })?;
-        if !meta.is_file() || meta.len() == 0 {
-            return Err(unavailable());
-        }
-        if meta.len() > MAX_FIRMWARE_FILE_BYTES {
+    fn from_binary(data: Vec<u8>, address: Option<u64>) -> Result<Self> {
+        let Some(address) = address.filter(|&a| a < ADDRESS_LIMIT) else {
+            return Err(OchetosError::coded(
+                ErrorCode::MissingBinaryAddress,
+                "core.image.missingBinaryAddress",
+            ));
+        };
+        if data.is_empty()
+            || data.len() as u64 > MAX_FIRMWARE_FILE_BYTES
+            || address + data.len() as u64 > ADDRESS_LIMIT
+        {
             return Err(OchetosError::coded(
                 ErrorCode::InvalidConfig,
-                "core.image.invalidFile",
+                "core.image.invalidSegments",
             ));
         }
-        // A concurrent rebuild can change the file between metadata and EOF.
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        std::fs::File::open(path)?
-            .take(meta.len() + 1)
-            .read_to_end(&mut data)?;
-        if data.len() as u64 != meta.len() {
-            return Err(unavailable());
-        }
-        Ok(data)
+        Ok(Self {
+            segments: vec![Segment {
+                address,
+                bytes: data,
+            }],
+            binary: true,
+            sections: None,
+            executable_ranges: None,
+        })
     }
 
     /// Parses firmware bytes for the given `format` extension.
@@ -149,7 +257,6 @@ impl FirmwareImage {
             ));
         }
         let fmt = format.to_ascii_lowercase();
-        let stored_binary_address = if fmt == "bin" { binary_address } else { None };
         let (mut raw_segments, sections, executable_ranges) = match fmt.as_str() {
             "elf" | "axf" | "out" => {
                 let loads = arm_elf32::load_segments(data)?;
@@ -179,22 +286,7 @@ impl FirmwareImage {
                 (segs, arm_elf32::sections(data), Some(execs))
             }
             "hex" => (Self::hex_segments(data)?, None, None),
-            "bin" => {
-                let Some(addr) = binary_address.filter(|&a| a < ADDRESS_LIMIT) else {
-                    return Err(OchetosError::coded(
-                        ErrorCode::MissingBinaryAddress,
-                        "core.image.missingBinaryAddress",
-                    ));
-                };
-                (
-                    vec![Segment {
-                        address: addr,
-                        bytes: data.to_vec(),
-                    }],
-                    None,
-                    None,
-                )
-            }
+            "bin" => return Self::from_binary(data.to_vec(), binary_address),
             _ => {
                 return Err(OchetosError::coded(
                     ErrorCode::InvalidConfig,
@@ -224,12 +316,31 @@ impl FirmwareImage {
 
         Ok(Self {
             segments: raw_segments,
-            binary_address: stored_binary_address,
+            binary: false,
             sections,
             executable_ranges,
         })
     }
 
+    /// Validated, nonoverlapping load segments in ascending address order.
+    #[must_use]
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    /// The single addressed payload when programming a raw BIN file.
+    #[must_use]
+    pub fn raw_binary(&self) -> Option<&Segment> {
+        self.segments.first().filter(|_| self.binary)
+    }
+
+    /// Allocated ELF sections, when present and usable for analysis.
+    #[must_use]
+    pub fn sections(&self) -> Option<&[FirmwareSection]> {
+        self.sections.as_deref()
+    }
+
+    /// Total bytes to program, excluding holes between segments.
     #[must_use]
     pub fn byte_count(&self) -> usize {
         self.segments.iter().map(|s| s.bytes.len()).sum()
@@ -249,13 +360,13 @@ impl FirmwareImage {
             load_bytes: self.byte_count(),
             required_flash_bytes,
             ram_bytes: self
-                .sections
-                .as_deref()
+                .sections()
                 .filter(|s| !s.is_empty())
                 .and_then(static_ram_bytes),
         }
     }
 
+    /// Coalesces adjacent segments into half-open physical address ranges.
     #[must_use]
     pub fn ranges(&self) -> Vec<Range<u64>> {
         let mut ranges: Vec<Range<u64>> = Vec::new();
@@ -323,7 +434,7 @@ impl FirmwareImage {
         (valid_stack && valid_reset).then_some(address)
     }
 
-    pub fn validate_internal_flash(&self, capacity: Option<usize>) -> Result<()> {
+    fn internal_flash(capacity: Option<usize>) -> Result<Range<u64>> {
         let Some(cap) = capacity.filter(|&c| c > 0) else {
             return Err(OchetosError::tr("core.image.unknownFlashCapacity"));
         };
@@ -331,18 +442,21 @@ impl FirmwareImage {
         if cap_u64 > ADDRESS_LIMIT - Self::STANDARD_FLASH_START {
             return Err(OchetosError::tr("core.image.unknownFlashCapacity"));
         }
-        let end = Self::STANDARD_FLASH_START + cap_u64;
+        Ok(Self::STANDARD_FLASH_START..Self::STANDARD_FLASH_START + cap_u64)
+    }
+
+    /// Rejects images that extend beyond the identified chip's internal Flash.
+    pub fn validate_internal_flash(&self, capacity: Option<usize>) -> Result<()> {
+        let flash = Self::internal_flash(capacity)?;
         if let Some(invalid) = self
-            .ranges()
-            .into_iter()
-            .find(|r| r.start < Self::STANDARD_FLASH_START || r.end > end)
+            .segments
+            .iter()
+            .map(Segment::range)
+            .find(|r| r.start < flash.start || r.end > flash.end)
         {
             return Err(OchetosError::tr_args(
                 "core.image.addressOutOfFlash",
-                &[
-                    &Self::address_label(&invalid),
-                    &Self::address_label(&(Self::STANDARD_FLASH_START..end)),
-                ],
+                &[&Self::address_label(&invalid), &Self::address_label(&flash)],
             ));
         }
         Ok(())
@@ -707,6 +821,52 @@ mod tests {
                 ErrorCode::InvalidConfig
             );
         }
+    }
+
+    #[test]
+    fn build_magic_and_explicit_bin_use_distinct_addresses_on_the_same_snapshot() {
+        let path = std::env::temp_dir().join(format!("ochetos-{}.BIN", uuid::Uuid::new_v4()));
+        let elf = test_helpers::make_test_elf(0x2000_c000, 0x0800_000d);
+        std::fs::write(&path, &elf).unwrap();
+        let build = FirmwareInput::read(&path, false).unwrap();
+        let bin = FirmwareInput::read(&path, true).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert!(build.check_target(Some(15)).is_err());
+        assert_eq!(build.check_target(Some(16)).unwrap(), None);
+        assert_eq!(
+            build.into_image(None).unwrap().segments[0].bytes,
+            elf[0x100..]
+        );
+        assert!(bin.check_target(None).is_err());
+        assert!(bin.check_target(Some(usize::MAX)).is_err());
+        assert!(bin.check_target(Some(elf.len() - 1)).is_err());
+        assert_eq!(
+            bin.check_target(Some(elf.len() + 3)).unwrap(),
+            Some(0x0800_0000..=0x0800_0003)
+        );
+        assert_eq!(
+            bin.into_image(Some(0x0800_0003)).unwrap().segments[0].bytes,
+            elf
+        );
+    }
+
+    #[test]
+    fn bin_load_address_validation_enforces_32bit_hex_bounds() {
+        for invalid in ["", "0x", "0x+1", "0x1_00", "0x１２", "0x000000000"] {
+            assert_eq!(FirmwareImage::parse_load_address(invalid), None);
+        }
+        assert_eq!(
+            FirmwareImage::parse_load_address("0x08000000"),
+            Some(0x0800_0000)
+        );
+        assert_eq!(
+            FirmwareImage::parse_load_address("0X08010000"),
+            Some(0x0801_0000)
+        );
+        assert_eq!(FirmwareImage::parse_load_address("08000000"), None);
+        assert_eq!(FirmwareImage::parse_load_address("0x100000000"), None);
+        assert_eq!(FirmwareImage::parse_load_address("not_hex"), None);
     }
 
     #[test]

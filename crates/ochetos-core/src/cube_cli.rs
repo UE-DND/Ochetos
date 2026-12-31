@@ -879,6 +879,7 @@ impl CubeProgrammer {
         Ok(register.bytes_from(value))
     }
 
+    /// Programs the validated snapshot, then checks the programmer’s verification report.
     pub fn write(
         &self,
         image: &FirmwareImage,
@@ -888,27 +889,31 @@ impl CubeProgrammer {
         cancel: &CancelToken,
         log: &ToolLog,
     ) -> Result<()> {
+        cancel.check()?;
         image.validate_internal_flash(confirmed.flash_bytes)?;
         let temp_dir = TempDir::new()?;
-        let snapshot_path: PathBuf;
-        let addr_str: String;
-        let command: Vec<&str> =
-            if let (Some(addr), Some(seg)) = (image.binary_address, image.segments.first()) {
-                snapshot_path = temp_dir.path().join("firmware.bin");
-                std::fs::write(&snapshot_path, &seg.bytes)?;
-                addr_str = Self::format_hex_address(addr);
-                vec!["-w", snapshot_path.to_str().unwrap_or(""), &addr_str, "-v"]
-            } else {
-                snapshot_path = temp_dir.path().join("firmware.hex");
-                std::fs::write(&snapshot_path, image.intel_hex())?;
-                vec!["-w", snapshot_path.to_str().unwrap_or(""), "-v"]
-            };
+        let (snapshot, address) = if let Some(seg) = image.raw_binary() {
+            let path = temp_dir.path().join("firmware.bin");
+            std::fs::write(&path, &seg.bytes)?;
+            (path, Some(Self::format_hex_address(seg.address)))
+        } else {
+            let path = temp_dir.path().join("firmware.hex");
+            std::fs::write(&path, image.intel_hex())?;
+            (path, None)
+        };
+        let path = snapshot
+            .to_str()
+            .ok_or_else(|| OchetosError::tr("core.cube.invalidTemporaryPath"))?;
+        let command: &[&str] = match address.as_deref() {
+            Some(addr) => &["-w", path, addr, "-v"],
+            None => &["-w", path, "-v"],
+        };
 
         self.read_confirming(connection, Some(confirmed), options, cancel, log)?;
 
         let result = match self.execute(
             connection,
-            &command,
+            command,
             options,
             ExecFlags {
                 confirmed_serial: confirmed.probe_serial_number.as_deref(),

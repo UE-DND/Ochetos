@@ -269,7 +269,7 @@ impl STM32Workflow {
         interaction.receive(WorkflowEvent::ToolsReady);
         interaction.receive(WorkflowEvent::SelectedImage {
             path: path.to_path_buf(),
-            address: image.binary_address,
+            address: image.raw_binary().map(|seg| seg.address),
             standalone,
         });
         let outcome = self
