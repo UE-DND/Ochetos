@@ -302,8 +302,11 @@ fn drain_pipe(pipe: Option<impl Read>, log: &ToolLog) -> Result<String> {
                     clipped = true;
                 }
                 captured.extend(slice.iter().copied());
+                // The previous read already emitted every complete line.
+                let previous = pending.len();
                 pending.extend_from_slice(slice);
-                if let Some(end) = pending.iter().rposition(|&b| b == b'\n' || b == b'\r') {
+                if let Some(last) = slice.iter().rposition(|&b| b == b'\n' || b == b'\r') {
+                    let end = previous + last;
                     log(&String::from_utf8_lossy(&pending[..=end]));
                     pending.drain(..=end);
                 } else if pending.len() > 16384 {
