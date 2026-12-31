@@ -490,6 +490,8 @@
   "sheet.binary.placeholder": "例如 0x08000000",
   "sheet.erase.description": "目标芯片内部 Flash 中的所有固件和数据都将被擦除。此操作无法撤销。",
   "sheet.erase.title": "擦除内部 Flash？",
+  "sheet.flash.bytes": "写入大小 {0} B",
+  "sheet.flash.start": "{0} · 起始地址 {1}",
   "sheet.flash.title": "将固件烧录到此目标？",
   "sheet.hardware.target": "目标：{0}",
   "sidebar.devices": "设备",

@@ -6,12 +6,14 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Cancel, Confirm, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*, px,
 };
 use ochetos_core::cube_cli::ChipConnection;
+use ochetos_core::firmware_image::FirmwareInput;
 use ochetos_core::l10n;
 use ochetos_core::stm32_workflow::{ConfirmedTarget, WorkflowAction};
 
@@ -143,7 +145,36 @@ impl Render for HardwareConfirmationModal {
             pending.chip.title(),
             pending.chip.details()
         );
-        let file_label = firmware.map(|f| f.file.display().to_string());
+        let file_label = firmware.map(|f| {
+            let (bytes, start) = match &f.input {
+                FirmwareInput::Addressed(image) => (
+                    image.byte_count(),
+                    image.segments().first().map(|s| s.address),
+                ),
+                FirmwareInput::Binary(bytes) => (bytes.len(), None),
+            };
+            let size = l10n::tr_args("sheet.flash.bytes", &[&bytes.to_string()]);
+            let summary = match start {
+                Some(addr) => {
+                    l10n::tr_args("sheet.flash.start", &[&size, &format!("0x{addr:08X}")])
+                }
+                None => size,
+            };
+            v_flex()
+                .gap(px(4.))
+                .child(ui::mono_box(
+                    Label::new(f.file.display().to_string())
+                        .id("hw-file")
+                        .selectable(true),
+                    cx,
+                ))
+                .child(
+                    Label::new(summary)
+                        .id("hw-write-size")
+                        .text_size(type_scale::CAPTION)
+                        .text_color(cx.theme().secondary_foreground),
+                )
+        });
 
         // Erasing requires activation of this button, never the dialog's default action.
         let confirm_btn = if is_erase {
@@ -164,15 +195,15 @@ impl Render for HardwareConfirmationModal {
         v_flex()
             .gap(px(12.))
             .child(
-                div()
+                Label::new(l10n::tr_args("sheet.hardware.target", &[&target_label]))
+                    .id("hw-target")
                     .text_size(type_scale::BODY)
-                    .text_color(cx.theme().secondary_foreground)
-                    .child(l10n::tr_args("sheet.hardware.target", &[&target_label])),
+                    .text_color(cx.theme().secondary_foreground),
             )
             .when(is_erase, |d| {
                 d.child(Alert::error("hw-erase-warn", l10n::tr("sheet.erase.description")).small())
             })
-            .when_some(file_label, |d, f| d.child(ui::mono_box(f, cx)))
+            .children(file_label)
             .when(needs_address, |d| {
                 d.child(
                     v_flex()
@@ -224,5 +255,198 @@ impl Render for HardwareConfirmationModal {
                     .child(confirm_btn),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preferences::PreferencesStore;
+    use crate::views::workspace_view::WorkspaceView;
+    use crate::workspace::{PendingHardwareConfirmation, Target};
+    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::{ExternalPaths, TestAppContext, VisualTestContext, size, test::TestWindowExt};
+    use ochetos_core::{cube_cli::ChipInformation, hardware::STLinkProbe};
+    use uuid::Uuid;
+
+    fn pending_erase() -> PendingHardwareConfirmation {
+        PendingHardwareConfirmation {
+            target: Target::Flash,
+            connection: ChipConnection::Swd(STLinkProbe {
+                id: 1,
+                label: "ST-LINK".into(),
+                serial_number: Some("123".into()),
+            }),
+            chip: ChipInformation {
+                id: 0x410,
+                name: None,
+                flash_bytes: Some(1024),
+                revision: None,
+                bootloader: None,
+                voltage: None,
+                probe_serial_number: None,
+            },
+            firmware: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn erase_focuses_cancel_and_both_enter_and_escape_dismiss_it(cx: &mut TestAppContext) {
+        let _guard = crate::lock_workspace_test();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::commands::register_keybindings(cx);
+            cx.set_reduce_motion(true);
+        });
+        let root = std::env::temp_dir().join(format!("ochetos-erase-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = PreferencesStore::load_or_default(root.join("settings.json")).unwrap();
+        let _cleanup = std::mem::DropGuard::new(root, |dir| std::fs::remove_dir_all(dir).unwrap());
+        store.data_mut().auto_check_updates = false;
+        let mut workspace = None;
+        let window = cx.open_window(size(px(880.), px(560.)), |window, cx| {
+            let view = cx.new(|cx| WorkspaceView::new(store, window, cx));
+            workspace = Some(view.read(cx).workspace.clone());
+            Root::new(view, window, cx)
+        });
+        let ws = workspace.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        for key in ["enter", "escape"] {
+            cx.update(|_, cx| {
+                ws.update(cx, |w, cx| {
+                    w.pending_confirmation = Some(pending_erase());
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                assert_eq!(window.find("hw-confirm-cancel").focused(), Some(true));
+                assert_eq!(window.find("hw-confirm-ok").focused(), Some(false));
+                // Even a dialog-level Confirm cannot authorize an erase.
+                assert!(!confirm_pending_hardware(&ws, false, cx));
+                assert_eq!(
+                    ws.read(cx).pending_confirmation.as_ref().unwrap().chip.id,
+                    0x410
+                );
+                window.press(key, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert!(!window.has_active_dialog(cx));
+                let state = ws.read(cx);
+                assert!(state.pending_confirmation.is_none());
+                assert!(state.active_task.is_none());
+                assert!(state.status_notice.is_none());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn rejected_drops_preserve_selection_and_bin_confirmation_obeys_flash_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::lock_workspace_test();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let root = std::env::temp_dir().join(format!("ochetos-confirm-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("fw.BIN");
+        std::fs::write(&file, [1, 2, 3, 4]).unwrap();
+        let mut store = PreferencesStore::load_or_default(root.join("settings.json")).unwrap();
+        let _cleanup = std::mem::DropGuard::new(root, |dir| std::fs::remove_dir_all(dir).unwrap());
+        store.data_mut().auto_check_updates = false;
+        let ws = cx.new(|cx| Workspace::initialize(store, cx));
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| w.select_firmware(file.clone(), cx));
+            for (paths, message) in [
+                (vec!["a.bin", "b.elf"], "flash.singleFile"),
+                (vec!["bad.txt"], "core.image.unsupportedFormat"),
+            ] {
+                let paths = ExternalPaths(paths.into_iter().map(Into::into).collect());
+                super::super::flash::drop_firmware(&ws, Target::Flash, &paths, cx);
+                assert_eq!(ws.read(cx).flash.file.as_ref(), Some(&file));
+                assert_eq!(
+                    ws.read(cx).status_notice.as_ref().unwrap().1,
+                    l10n::tr(message)
+                );
+            }
+        });
+        let expected_path = file.display().to_string();
+        ws.update(cx, |w, _| {
+            let input = FirmwareInput::read(&file, true).unwrap();
+            w.pending_confirmation = Some(PendingHardwareConfirmation {
+                firmware: Some(PendingFirmware {
+                    starts: input.check_target(Some(1024)).unwrap(),
+                    file,
+                    standalone: true,
+                    input,
+                    address_input: String::new(),
+                }),
+                ..pending_erase()
+            });
+        });
+        let owner = ws.clone();
+        let window = cx.open_window(size(px(460.), px(440.)), move |window, cx| {
+            HardwareConfirmationModal::new(owner, window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("hw-confirm-ok").disabled(), Some(true));
+            assert_eq!(window.find("hw-file").value(), Some(expected_path.as_str()));
+            assert_eq!(
+                window.find("hw-write-size").value(),
+                Some(l10n::tr_args("sheet.flash.bytes", &["4"]).as_str())
+            );
+            let target = window.find("hw-target");
+            let target = target.value().unwrap();
+            assert!(target.contains("123") && target.contains("0x410"));
+            assert_eq!(
+                window.find("hw-bin-address").label(),
+                Some(l10n::tr("sheet.binary.addressLabel").as_str())
+            );
+            window.click("hw-bin-address", cx);
+            window.input("0x080003FD", cx);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("hw-confirm-ok").disabled(), Some(true));
+            assert!(!confirm_pending_hardware(&ws, false, cx));
+            window.click("fill-default-bin-addr", cx);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("hw-bin-address").value(), Some("0x08000000"));
+            assert_eq!(window.find("hw-bin-address").focused(), Some(true));
+            assert_ne!(window.find("hw-confirm-ok").disabled(), Some(true));
+            window.press("secondary-z", cx);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("hw-bin-address").value(), Some("0x080003FD"));
+            assert_eq!(window.find("hw-confirm-ok").disabled(), Some(true));
+            window.press("backspace", cx);
+            window.input("C", cx);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let firmware = ws
+                .read(cx)
+                .pending_confirmation
+                .as_ref()
+                .unwrap()
+                .firmware
+                .as_ref()
+                .unwrap();
+            assert_eq!(firmware.resolved_address().unwrap(), Some(0x0800_03fc));
+            assert!(!confirm_pending_hardware(&ws, true, cx));
+        });
     }
 }

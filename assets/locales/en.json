@@ -490,6 +490,8 @@
   "sheet.binary.placeholder": "e.g. 0x08000000",
   "sheet.erase.description": "All firmware and data in the target’s internal Flash will be erased. This can’t be undone.",
   "sheet.erase.title": "Erase internal Flash?",
+  "sheet.flash.bytes": "Write size {0} B",
+  "sheet.flash.start": "{0} · First address {1}",
   "sheet.flash.title": "Flash firmware to this target?",
   "sheet.hardware.target": "Target: {0}",
   "sidebar.devices": "Devices",
