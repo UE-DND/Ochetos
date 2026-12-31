@@ -1777,17 +1777,22 @@ impl StreamLogs {
 }
 
 fn append_log_tail(tail: &mut String, plain: &str) {
-    tail.push_str(plain);
-    if tail.len() > MAX_LOG_TAIL_BYTES {
-        let cut = tail.ceil_char_boundary(tail.len() - MAX_LOG_TAIL_BYTES);
-        tail.drain(..cut);
-    }
-    let line_count = tail.lines().count();
-    if line_count > MAX_LOG_TAIL_LINES {
-        let skip = line_count - MAX_LOG_TAIL_LINES;
-        if let Some((idx, _)) = tail.match_indices('\n').nth(skip - 1) {
-            tail.drain(..=idx);
-        }
+    // Trim before appending so one large subprocess write cannot permanently
+    // inflate a 4 KiB tail. Keep both sides on complete UTF-8 boundaries.
+    let keep = MAX_LOG_TAIL_BYTES.saturating_sub(plain.len());
+    let cut = tail.ceil_char_boundary(tail.len().saturating_sub(keep));
+    tail.drain(..cut);
+    let start = plain.ceil_char_boundary(plain.len().saturating_sub(MAX_LOG_TAIL_BYTES));
+    tail.push_str(&plain[start..]);
+    // A final terminator closes the last line. CRLF is one separator even
+    // when it arrived in different reads.
+    let body = tail.trim_suffix('\n').trim_suffix('\r');
+    if let Some((idx, _)) = body
+        .rmatch_indices(['\r', '\n'])
+        .filter(|&(idx, sep)| sep != "\r" || !body[idx + 1..].starts_with('\n'))
+        .nth(MAX_LOG_TAIL_LINES - 1)
+    {
+        tail.drain(..=idx);
     }
 }
 
@@ -1964,6 +1969,13 @@ mod tests {
         let big = format!("{}\n", "x".repeat(MAX_LOG_TAIL_BYTES * 2));
         append_log_tail(&mut tail, &big);
         assert!(tail.len() <= MAX_LOG_TAIL_BYTES);
+        append_log_tail(&mut tail, &"测".repeat(MAX_LOG_TAIL_BYTES));
+        assert_eq!(tail, "测".repeat(MAX_LOG_TAIL_BYTES / 3));
+        append_log_tail(&mut tail, "OK");
+        assert_eq!(
+            tail,
+            format!("{}OK", "测".repeat((MAX_LOG_TAIL_BYTES - 2) / 3))
+        );
     }
 
     #[test]
