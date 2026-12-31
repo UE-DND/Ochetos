@@ -312,11 +312,7 @@ impl ConsoleBuffer {
 
     fn trim_transcripts(&mut self, timestamp: Option<&str>, prefix: &str) {
         let limit = TRANSCRIPT_TRIM_BYTES - GAP_MARKER.len() - 1;
-        let Some(timed) = &mut self.timed_transcript else {
-            let tail = utf8_tail(&self.transcript, limit);
-            self.transcript = format!("{GAP_MARKER}\n{tail}");
-            return;
-        };
+        let timed = self.timed_transcript.as_deref().unwrap_or(&self.transcript);
 
         // Both exports must start on the same record, even when timestamps
         // account for most of the bytes. Walk only the suffix we will keep.
@@ -339,7 +335,9 @@ impl ConsoleBuffer {
                 "{GAP_MARKER}\n{}",
                 &self.transcript[self.transcript.len() - plain_len..]
             );
-            *timed = format!("{GAP_MARKER}\n{}", &timed[timed.len() - timed_len..]);
+            if let Some(timed) = &mut self.timed_transcript {
+                *timed = format!("{GAP_MARKER}\n{}", &timed[timed.len() - timed_len..]);
+            }
         } else {
             // A single oversized row still needs its original timestamp and TX label.
             let stamp = if self.continues_line {
@@ -351,7 +349,9 @@ impl ConsoleBuffer {
                 .filter(|s| s.len() + 2 + prefix.len() < limit)
                 .map_or_default(|s| format!("{s}  "));
             let tail = utf8_tail(&self.transcript, limit - stamp.len() - prefix.len());
-            *timed = format!("{GAP_MARKER}\n{stamp}{prefix}{tail}");
+            if let Some(timed) = &mut self.timed_transcript {
+                *timed = format!("{GAP_MARKER}\n{stamp}{prefix}{tail}");
+            }
             self.transcript = format!("{GAP_MARKER}\n{prefix}{tail}");
         }
     }
@@ -626,6 +626,22 @@ mod tests {
             (batch.byte_count, batch.newline_count),
             (CONSOLE_CAPACITY + 5, 1)
         );
+    }
+
+    #[test]
+    fn build_transcript_rollover_does_not_invent_a_partial_diagnostic() {
+        let mut buffer = ConsoleBuffer::new(ConsoleMode::Build);
+        let line = "src/main.c:34: warning: test\n";
+        buffer.append(
+            &line.repeat(CONSOLE_CAPACITY / line.len() + 1),
+            None,
+            false,
+            AnsiStyle::PLAIN,
+        );
+        let tail = buffer.transcript().strip_prefix("…\n").unwrap();
+        assert!(tail.starts_with(line));
+        assert!(tail.ends_with(line));
+        assert!(tail.len().is_multiple_of(line.len()));
     }
 
     #[test]
