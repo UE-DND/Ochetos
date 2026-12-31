@@ -522,6 +522,10 @@ impl ConsoleBuffer {
 
     fn classify(line: &str) -> LineKind {
         let lower = line.to_ascii_lowercase();
+        let msvc = lower
+            .split_once("):")
+            .or_else(|| lower.split_once(") :"))
+            .and_then(|(_, message)| message.split_ascii_whitespace().next());
         if line.starts_with("[错误]")
             || line.starts_with("[Error]")
             || lower.contains("error:")
@@ -530,17 +534,29 @@ impl ConsoleBuffer {
             || lower.contains("multiple definition")
             || lower.contains("cmake error")
             || lower.contains("cmake deprecation error")
-            || lower
-                .match_indices("failed")
-                .any(|(i, _)| lower[..i].split_whitespace().next_back() != Some("0"))
+            || msvc == Some("error")
         {
             return LineKind::Error;
         }
         if lower.contains("warning:")
+            || msvc == Some("warning")
             || lower.contains("cmake warning")
             || lower.contains("cmake deprecation warning")
         {
             return LineKind::Warning;
+        }
+        // A file like failed_tests.c and a successful "0 failed" summary are
+        // ordinary output. Keep explicit diagnostic severity ahead of prose.
+        if lower.contains("failed") {
+            let mut previous = None;
+            for word in lower.split_whitespace() {
+                if word.trim_matches(['[', ']', '(', ')', '.', ',', ':', '!', ';']) == "failed"
+                    && previous != Some("0")
+                {
+                    return LineKind::Error;
+                }
+                previous = Some(word);
+            }
         }
         if line.contains("OCHETOS_UART_VERIFIED")
             || line.contains("OCHETOS_SWD_VERIFIED")
@@ -776,6 +792,26 @@ mod tests {
     #[test]
     fn distinguishes_zero_failures_from_double_digit_counts_and_linker_errors() {
         assert_eq!(ConsoleBuffer::classify("Tests: 0 failed"), LineKind::Normal);
+        assert_eq!(
+            ConsoleBuffer::classify("Building src/failed_tests.c"),
+            LineKind::Info
+        );
+        assert_eq!(
+            ConsoleBuffer::classify("FAILED: target.elf"),
+            LineKind::Error
+        );
+        assert_eq!(
+            ConsoleBuffer::classify("ninja: subcommand failed."),
+            LineKind::Error
+        );
+        assert_eq!(
+            ConsoleBuffer::classify("main.c(3,5): error C2065: i"),
+            LineKind::Error
+        );
+        assert_eq!(
+            ConsoleBuffer::classify("main.c(4) : warning C4714: inlining failed"),
+            LineKind::Warning
+        );
         assert_eq!(ConsoleBuffer::classify("Tests: 10 failed"), LineKind::Error);
         assert_eq!(
             ConsoleBuffer::classify("ld: multiple definition of main"),

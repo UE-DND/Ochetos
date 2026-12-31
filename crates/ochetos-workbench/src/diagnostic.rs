@@ -28,11 +28,25 @@ impl BuildDiagnosticLocation {
     /// Parses a source location from a build log line emitted by GCC, Clang, GNU ld, or `CMake`.
     #[must_use]
     pub fn parse(log_line: &str) -> Option<Self> {
-        let trimmed = log_line.trim();
-        if trimmed.is_empty() {
-            return None;
+        Self::parse_with_message(log_line).map(|(location, _)| location)
+    }
+
+    /// Returns the location and its original message without reparsing the path.
+    /// For `CMake` headers and include chains, retains the full descriptive line.
+    #[must_use]
+    pub fn parse_with_message(log_line: &str) -> Option<(Self, &str)> {
+        let line = log_line.trim();
+        if let Some(loc) = Self::parse_cmake(line) {
+            return Some((loc, line));
         }
-        Self::parse_cmake(trimmed).or_else(|| Self::parse_compiler_or_linker(trimmed))
+        if let Some(rest) = line
+            .strip_prefix("In file included from ")
+            .or_else(|| line.strip_prefix("from "))
+        {
+            return Self::extract_path_line_column(rest, false).map(|(loc, _)| (loc, line));
+        }
+        let source = Self::strip_linker_prefix(line);
+        Self::extract_path_line_column(source, true).or_else(|| Self::parse_msvc(source))
     }
 
     /// Joins relative source paths to the project root without touching the filesystem.
@@ -59,14 +73,58 @@ impl BuildDiagnosticLocation {
         .find_map(|p| line.strip_prefix(p).and_then(Self::extract_path_and_line))
     }
 
-    fn parse_compiler_or_linker(line: &str) -> Option<Self> {
-        ["In file included from ", "from "]
-            .into_iter()
-            .find_map(|p| {
-                line.strip_prefix(p)
-                    .and_then(|r| Self::extract_path_line_column(r, false))
-            })
-            .or_else(|| Self::extract_path_line_column(line, true))
+    fn strip_linker_prefix(mut line: &str) -> &str {
+        // Remove only recognized tool and object labels. Drive colons and spaces
+        // in the actual source path must survive on both platforms.
+        while let Some((prefix, rest)) = line.split_once(": ") {
+            let name = prefix.rsplit(['/', '\\']).next().unwrap_or(prefix);
+            let tool = name.trim_suffix(".exe");
+            if !matches!(tool, "ld" | "ld.bfd" | "ld.lld")
+                && !tool.ends_with("-ld")
+                && !tool.ends_with("-ld.bfd")
+                && !Path::new(name.trim_suffix(')'))
+                    .extension()
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj")
+                    })
+            {
+                break;
+            }
+            line = rest.trim_start();
+        }
+        line
+    }
+
+    fn parse_msvc(text: &str) -> Option<(Self, &str)> {
+        let (head, tail) = text.split_once("):").or_else(|| text.split_once(") :"))?;
+        let (path, coords) = head.rsplit_once('(')?;
+        let path = path.trim_end();
+        if !Self::is_plausible_path(path) {
+            return None;
+        }
+        let (line, column) = match coords.split_once(',') {
+            Some((row, col)) => (
+                row,
+                Some(col.trim().parse::<usize>().ok()?).filter(|&n| n > 0),
+            ),
+            None => (coords, None),
+        };
+        let line = line.parse::<usize>().ok()?;
+        let message = tail.trim_start();
+        let category = message.split_once(':')?.0.to_ascii_lowercase();
+        let category = category.trim_prefix("fatal ");
+        let severity = category.split_ascii_whitespace().next()?;
+        if line == 0 || !matches!(severity, "warning" | "error" | "note") {
+            return None;
+        }
+        Some((
+            Self {
+                path: path.to_owned(),
+                line,
+                column,
+            },
+            message,
+        ))
     }
 
     fn extract_path_and_line(substring: &str) -> Option<Self> {
@@ -90,7 +148,10 @@ impl BuildDiagnosticLocation {
         })
     }
 
-    fn extract_path_line_column(substring: &str, require_diagnostic_tail: bool) -> Option<Self> {
+    fn extract_path_line_column(
+        substring: &str,
+        require_diagnostic_tail: bool,
+    ) -> Option<(Self, &str)> {
         // Skip Windows drive colon (e.g. `C:\...`) when scanning for `:line`.
         let mut search_start = if Self::has_windows_drive_prefix(substring.trim_start()) {
             let leading = substring.len() - substring.trim_start().len();
@@ -138,11 +199,14 @@ impl BuildDiagnosticLocation {
                     tail.is_empty() || tail.starts_with(':') || tail.starts_with(',')
                 };
                 if valid_tail {
-                    return Some(Self {
-                        path: raw_path.to_string(),
-                        line,
-                        column,
-                    });
+                    return Some((
+                        Self {
+                            path: raw_path.to_string(),
+                            line,
+                            column,
+                        },
+                        tail.trim_prefix(':').trim_start(),
+                    ));
                 }
             }
             search_start = after_colon;
@@ -286,6 +350,50 @@ mod tests {
             (gcc.path.as_str(), gcc.line, gcc.column),
             ("main.c", 15, None)
         );
+    }
+
+    #[test]
+    fn linker_and_windows_tool_prefixes_leave_a_resolvable_location() {
+        for (input, expected, column, message) in [
+            (
+                r"C:\Program Files\bin\arm-none-eabi-ld.exe: build/foo.c.obj: D:\My App\main.c:42: undefined reference to foo",
+                r"D:\My App\main.c",
+                None,
+                "undefined reference to foo",
+            ),
+            (
+                "/opt/arm-none-eabi-ld: libhal.a(gpio.o): Core/Src/main.c:42: multiple definition of foo",
+                "Core/Src/main.c",
+                None,
+                "multiple definition of foo",
+            ),
+            (
+                r"D:\Board (A)\main.c(42,5): error C2065: 'i'",
+                r"D:\Board (A)\main.c",
+                Some(5),
+                "error C2065: 'i'",
+            ),
+            (
+                r"src\main.c(42) : warning C4101: unused",
+                r"src\main.c",
+                None,
+                "warning C4101: unused",
+            ),
+        ] {
+            let (loc, actual) = BuildDiagnosticLocation::parse_with_message(input).unwrap();
+            assert_eq!(
+                (loc.path.as_str(), loc.line, loc.column),
+                (expected, 42, column)
+            );
+            assert_eq!(actual, message);
+        }
+        for invalid in [
+            "main.c(0): error C1: bad",
+            "main.c(3): task: building",
+            "main.c(1,b): error: bad",
+        ] {
+            assert_eq!(BuildDiagnosticLocation::parse(invalid), None);
+        }
     }
 
     #[test]

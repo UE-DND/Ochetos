@@ -1848,13 +1848,21 @@ fn emit_diagnostic_line(mode: OutputMode, plain: &str, state: &Arc<Mutex<Workflo
     if trimmed.starts_with("In file included from ") || trimmed.starts_with("from ") {
         return;
     }
-    let Some(loc) = BuildDiagnosticLocation::parse(trimmed) else {
+    let Some((loc, message)) = BuildDiagnosticLocation::parse_with_message(trimmed) else {
         return;
     };
-    let diag = DiagnosticJson::from_location(loc, trimmed);
-    if diag.message.starts_with("note:") {
+    if message
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("note:"))
+    {
         return;
     }
+    let diag = DiagnosticJson {
+        path: loc.path,
+        line: loc.line,
+        column: loc.column,
+        message: message.to_owned(),
+    };
     let key = (
         diag.path.clone(),
         diag.line,
@@ -1950,6 +1958,27 @@ mod tests {
         assert_eq!(snap.diagnostics[0].path, "main.c");
         assert_eq!(snap.diagnostics[0].message, "error: note: nested");
         assert_eq!(snap.diagnostics[1].message, "warning: final");
+    }
+
+    #[test]
+    fn mixed_terminators_bound_progress_and_linker_messages_keep_only_the_source() {
+        let state = Arc::new(Mutex::new(WorkflowCapture::default()));
+        let logs = StreamLogs::new(OutputMode::Json, true, false, Some(state.clone()));
+        for i in 0..50 {
+            logs.stdout()(&format!("step {i}\r"));
+            if i % 2 == 0 {
+                logs.stdout()("\n");
+            }
+        }
+        assert!(logs.tail().starts_with("step 20\r\nstep 21\r"));
+        logs.stderr()(
+            "src/main.c:3: Note: ignored\narm-none-eabi-ld: build/main.c.obj: src/main.c:8: undefined reference to foo\n",
+        );
+        logs.stderr()("src/main.c:8: undefined reference to foo\n");
+        let snap = state.lock().unwrap();
+        assert_eq!(snap.diagnostics.len(), 1);
+        assert_eq!(snap.diagnostics[0].path, "src/main.c");
+        assert_eq!(snap.diagnostics[0].message, "undefined reference to foo");
     }
 
     #[test]

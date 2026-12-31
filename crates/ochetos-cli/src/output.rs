@@ -3,7 +3,6 @@ use ochetos_core::cube_cli::{ChipConnection, ChipInformation, OptionBytesInfo, R
 use ochetos_core::error::{ErrorCode, FlashProgress, OchetosError, ResetState, WriteState};
 use ochetos_core::hardware::{DFUDevice, STLinkProbe, SerialDevice};
 use ochetos_core::stm32_workflow::WorkflowStage;
-use ochetos_workbench::BuildDiagnosticLocation;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -100,48 +99,6 @@ pub struct DiagnosticJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<usize>,
     pub message: String,
-}
-
-impl DiagnosticJson {
-    #[must_use]
-    pub fn from_location(loc: BuildDiagnosticLocation, raw: &str) -> Self {
-        let trimmed = raw.trim();
-        let message = strip_diagnostic_prefix(trimmed, &loc);
-        Self {
-            path: loc.path,
-            line: loc.line,
-            column: loc.column,
-            message,
-        }
-    }
-}
-
-fn strip_diagnostic_prefix(trimmed: &str, loc: &BuildDiagnosticLocation) -> String {
-    let Some(rest) = trimmed.strip_prefix(&loc.path) else {
-        return trimmed.to_string();
-    };
-    let Some(rest) = rest.strip_prefix(':') else {
-        return trimmed.to_string();
-    };
-    let rest = rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    let rest = if let Some(after) = rest.strip_prefix(':')
-        && let Some((column, message)) = after.split_once(':')
-        && !column.is_empty()
-        && column.bytes().all(|b| b.is_ascii_digit())
-    {
-        message
-    } else {
-        rest
-    };
-    let stripped = rest
-        .strip_prefix(':')
-        .map_or(rest, str::trim_start)
-        .trim_start();
-    if stripped.is_empty() {
-        trimmed.to_string()
-    } else {
-        stripped.to_string()
-    }
 }
 
 /// Inserts `value` into `map` only when `Some`.
