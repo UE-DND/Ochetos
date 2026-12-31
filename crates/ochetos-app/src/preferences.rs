@@ -119,6 +119,30 @@ impl Default for SettingsData {
     }
 }
 
+impl SettingsData {
+    fn validate(&self) -> Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        if self.version != SETTINGS_SCHEMA_VERSION
+            || !self.workbench_layout.is_valid()
+            || !(0.85..=1.35).contains(&self.text_scale)
+            || !(8.0..=40.0).contains(&self.console_font_size)
+            || !(8.0..=40.0).contains(&self.terminal_font_size)
+            || !(0.0..=106.0).contains(&self.terminal_minimum_contrast)
+            || !(204.0..=340.0).contains(&self.sidebar_width)
+            || !(240.0..=400.0).contains(&self.inspector_width)
+            || self
+                .projects
+                .iter()
+                .any(|p| p.id.is_nil() || !ids.insert(p.id) || !p.path.is_absolute())
+        {
+            return Err(OchetosError::tr("error.invalidLayout"));
+        }
+        self.flash_preferences.configuration.validate()?;
+        self.serial_preferences.configuration.validate()?;
+        Ok(())
+    }
+}
+
 pub struct PreferencesStore {
     file: PathBuf,
     data: SettingsData,
@@ -136,24 +160,7 @@ impl PreferencesStore {
             Ok(bytes) => {
                 let parsed: SettingsData =
                     serde_json::from_slice(&bytes).map_err(|e| OchetosError::Io(e.to_string()))?;
-                let mut ids = std::collections::HashSet::new();
-                if parsed.version != SETTINGS_SCHEMA_VERSION
-                    || !parsed.workbench_layout.is_valid()
-                    || !(0.85..=1.35).contains(&parsed.text_scale)
-                    || !(8.0..=40.0).contains(&parsed.console_font_size)
-                    || !(8.0..=40.0).contains(&parsed.terminal_font_size)
-                    || !(0.0..=106.0).contains(&parsed.terminal_minimum_contrast)
-                    || !(204.0..=340.0).contains(&parsed.sidebar_width)
-                    || !(240.0..=400.0).contains(&parsed.inspector_width)
-                    || parsed
-                        .projects
-                        .iter()
-                        .any(|p| p.id.is_nil() || !ids.insert(p.id) || !p.path.is_absolute())
-                {
-                    return Err(OchetosError::tr("error.invalidLayout"));
-                }
-                parsed.flash_preferences.configuration.validate()?;
-                parsed.serial_preferences.configuration.validate()?;
+                parsed.validate()?;
                 parsed
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsData::default(),
@@ -211,8 +218,7 @@ impl PreferencesStore {
     }
 
     pub fn save(&self) -> Result<()> {
-        self.data.flash_preferences.configuration.validate()?;
-        self.data.serial_preferences.configuration.validate()?;
+        self.data.validate()?;
         let json =
             serde_json::to_vec_pretty(&self.data).map_err(|e| OchetosError::Io(e.to_string()))?;
         ochetos_core::atomic_write_bytes(&self.file, &json)
@@ -239,6 +245,22 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), json);
         }
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn invalid_window_geometry_cannot_replace_readable_settings() {
+        let file = std::env::temp_dir().join(format!("settings-{}.json", Uuid::new_v4()));
+        let mut store = PreferencesStore::load_or_default(file.clone()).unwrap();
+        store.data_mut().sidebar_width = 270.0;
+        store.save().unwrap();
+        let original = store.data().clone();
+        for invalid in [f32::NAN, 0.0, f32::INFINITY] {
+            store.data_mut().sidebar_width = invalid;
+            assert!(store.save().is_err());
+        }
+        let restored = PreferencesStore::load_or_default(file.clone()).unwrap();
+        assert_eq!(restored.data(), &original);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
