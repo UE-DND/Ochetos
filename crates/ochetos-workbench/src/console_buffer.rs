@@ -27,7 +27,7 @@ pub struct ConsoleBatch {
 
 #[derive(Default)]
 struct InboxPending {
-    text: String,
+    bytes: VecDeque<u8>,
     byte_count: usize,
     newline_count: usize,
     scheduled: bool,
@@ -62,16 +62,19 @@ impl ConsoleInbox {
         let newline_count = text.bytes().filter(|&b| b == b'\n').count();
         let tail = utf8_tail(text, CONSOLE_CAPACITY);
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if count >= CONSOLE_CAPACITY {
-            guard.text = tail.to_string();
-        } else {
-            guard.text.push_str(tail);
-            if guard.text.len() > CONSOLE_CAPACITY {
-                guard.text = utf8_tail(&guard.text, CONSOLE_CAPACITY).to_string();
+        // Discard an old prefix without shifting the entire backlog on each short write.
+        let excess = (guard.bytes.len() + count).saturating_sub(CONSOLE_CAPACITY);
+        if excess >= guard.bytes.len() {
+            guard.bytes.clear();
+        } else if excess > 0 {
+            guard.bytes.drain(..excess);
+            while guard.bytes.front().is_some_and(|b| b & 0xc0 == 0x80) {
+                guard.bytes.pop_front();
             }
         }
-        guard.byte_count += count;
-        guard.newline_count += newline_count;
+        guard.bytes.extend(tail.as_bytes());
+        guard.byte_count = guard.byte_count.saturating_add(count);
+        guard.newline_count = guard.newline_count.saturating_add(newline_count);
         !std::mem::replace(&mut guard.scheduled, true)
     }
 
@@ -85,8 +88,9 @@ impl ConsoleInbox {
             pending
         };
         ConsoleBatch {
-            has_gap: pending.byte_count > pending.text.len(),
-            text: pending.text,
+            has_gap: pending.byte_count > pending.bytes.len(),
+            // Only complete UTF-8 chunks enter the queue and eviction skips continuation bytes.
+            text: String::from_utf8_lossy_owned(pending.bytes.into()),
             byte_count: pending.byte_count,
             newline_count: pending.newline_count,
         }
@@ -543,6 +547,25 @@ impl ConsoleBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_evicts_whole_characters_when_small_writes_wrap_the_queue() {
+        let inbox = ConsoleInbox::new();
+        let initial = format!("中{}", "a".repeat(CONSOLE_CAPACITY - 3));
+        assert!(inbox.append(&initial));
+        assert!(!inbox.append("b"));
+        assert!(!inbox.append("界\n"));
+        let batch = inbox.drain(true);
+        assert!(batch.has_gap);
+        assert_eq!(
+            batch.text,
+            format!("{}b界\n", "a".repeat(CONSOLE_CAPACITY - 5))
+        );
+        assert_eq!(
+            (batch.byte_count, batch.newline_count),
+            (CONSOLE_CAPACITY + 5, 1)
+        );
+    }
 
     #[test]
     fn timed_export_preserves_long_rows_tx_and_gaps_independently_of_visible_history() {
