@@ -263,6 +263,7 @@
   "error.confirmedTargetChanged": "The selected target changed or disconnected.",
   "error.disconnectMonitor": "Stop listening on the current serial port first.",
   "error.duplicateProject": "This folder already belongs to another project.",
+  "error.exportSource": "Choose a different name or folder to keep the original build output.",
   "error.home": "Cannot locate your home folder.",
   "error.invalidLayout": "Invalid workspace settings.",
   "error.noCMakeLists": "Choose the project root folder containing CMakeLists.txt.",

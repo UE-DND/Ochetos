@@ -263,6 +263,7 @@
   "error.confirmedTargetChanged": "选定的目标已改变或断开连接。",
   "error.disconnectMonitor": "请先停止当前串口监听。",
   "error.duplicateProject": "该文件夹已属于其他项目。",
+  "error.exportSource": "请更改文件名或选择其他文件夹，以保留原始构建产物。",
   "error.home": "找不到用户主目录。",
   "error.invalidLayout": "工作区设置无效。",
   "error.noCMakeLists": "未找到 CMakeLists.txt。请选择包含该文件的项目根目录。",

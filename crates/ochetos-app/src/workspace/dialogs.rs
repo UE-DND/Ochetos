@@ -32,7 +32,7 @@ impl Workspace {
     pub fn export_log(owner: &Entity<Self>, text: String, cx: &mut App) {
         Self::choose_destination(owner, "Ochetos.log", cx, move |_, path, cx| {
             Self::export_file(cx, move || {
-                std::fs::write(&path, text)?;
+                ochetos_core::atomic_write_bytes(&path, text.as_bytes())?;
                 Ok(path)
             });
         });
@@ -46,13 +46,7 @@ impl Workspace {
             .to_string_lossy();
         Self::choose_destination(owner, &name, cx, move |_, path, cx| {
             Self::export_file(cx, move || {
-                let image = ochetos_core::firmware_image::FirmwareImage::from_build(&source, None)?;
-                let bytes = if binary {
-                    image.flat_binary(0xff)?.1
-                } else {
-                    image.intel_hex()
-                };
-                std::fs::write(&path, bytes)?;
+                export_firmware(&source, &path, binary)?;
                 Ok(path)
             });
         });
@@ -155,5 +149,48 @@ impl Workspace {
     pub fn report_error(&mut self, error: impl ToString, cx: &mut Context<'_, Self>) {
         self.set_banner(CalloutKind::Danger, error.to_string());
         cx.notify();
+    }
+}
+
+fn export_firmware(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    binary: bool,
+) -> ochetos_core::error::Result<()> {
+    if destination.try_exists()?
+        && dunce::canonicalize(source)? == dunce::canonicalize(destination)?
+    {
+        return Err(ochetos_core::error::OchetosError::tr("error.exportSource"));
+    }
+    let image = ochetos_core::firmware_image::FirmwareImage::from_build(source, None)?;
+    let bytes = if binary {
+        image.flat_binary(0xff)?.1
+    } else {
+        image.intel_hex()
+    };
+    ochetos_core::atomic_write_bytes(destination, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn export_keeps_the_source_and_previous_destination_on_failure() {
+        let root = std::env::temp_dir().join(format!("ochetos-export-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("output.hex");
+        let bin = root.join("output.bin");
+        let _cleanup = std::mem::DropGuard::new(root, |dir| fs::remove_dir_all(dir).unwrap());
+        let valid = ":0100000001FE\n:00000001FF\n";
+        fs::write(&source, valid).unwrap();
+        assert!(export_firmware(&source, &source, true).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), valid);
+        export_firmware(&source, &bin, true).unwrap();
+        fs::write(&source, "incomplete").unwrap();
+        assert!(export_firmware(&source, &bin, true).is_err());
+        assert_eq!(fs::read(&bin).unwrap(), [1]);
     }
 }
