@@ -4,7 +4,7 @@ use crate::error::{
     CommandResult, ErrorCode, FlashProgress, OchetosError, ResetState, Result, WriteState,
     ok_if_found, programming_deadline,
 };
-use crate::firmware_image::FirmwareImage;
+use crate::firmware_image::{FirmwareImage, read_firmware_bytes};
 use crate::hardware::{DFUDevice, DeviceDiscovery, STLinkProbe, SerialDevice};
 use crate::l10n;
 use crate::project::{FlashMethod, FlashOptions, SwdConnectMode};
@@ -855,10 +855,12 @@ impl CubeProgrammer {
         let temp_dir = TempDir::new()?;
         let output = temp_dir.path().join("capacity.bin");
         let addr_str = format!("0x{:08X}", register.address);
-        let out_str = output.to_string_lossy().into_owned();
+        let out_str = output
+            .to_str()
+            .ok_or_else(|| OchetosError::tr("core.cube.invalidTemporaryPath"))?;
         let result = self.execute(
             connection,
-            &["--upload", &addr_str, "4", &out_str],
+            &["--upload", &addr_str, "4", out_str],
             options,
             ExecFlags {
                 reuse_uart: true,
@@ -871,12 +873,15 @@ impl CubeProgrammer {
         if !result.succeeded() || Self::reports_error(&result.diagnostic()) {
             return Ok(None);
         }
-        let data = std::fs::read(&output)?;
-        if data.len() != 4 {
+        cancel.check()?;
+        // A factory capacity register occupies exactly one 32-bit word.
+        let mut file = std::fs::File::open(output)?;
+        if file.metadata()?.len() != 4 {
             return Ok(None);
         }
-        let value = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        Ok(register.bytes_from(value))
+        let mut data = [0; 4];
+        file.read_exact(&mut data)?;
+        Ok(register.bytes_from(u32::from_le_bytes(data)))
     }
 
     /// Programs the validated snapshot, then checks the programmer’s verification report.
@@ -1065,6 +1070,7 @@ impl CubeProgrammer {
         Ok(())
     }
 
+    /// Saves a complete, capacity-checked Flash backup using an atomic replacement.
     pub fn dump_flash(
         &self,
         connection: &ChipConnection,
@@ -1087,11 +1093,13 @@ impl CubeProgrammer {
             .join(if is_hex { "backup.hex" } else { "backup.bin" });
         let start_addr = Self::format_hex_address(FirmwareImage::STANDARD_FLASH_START);
         let size_hex = format!("0x{flash_bytes:X}");
-        let snap_str = snapshot.to_string_lossy().into_owned();
+        let snap_str = snapshot
+            .to_str()
+            .ok_or_else(|| OchetosError::tr("core.cube.invalidTemporaryPath"))?;
 
         let result = self.execute(
             connection,
-            &["--upload", &start_addr, &size_hex, &snap_str],
+            &["--upload", &start_addr, &size_hex, snap_str],
             options,
             ExecFlags {
                 confirmed_serial: confirmed.probe_serial_number.as_deref(),
@@ -1105,16 +1113,15 @@ impl CubeProgrammer {
         if !result.succeeded() || Self::reports_error(&result.diagnostic()) {
             return Err(OchetosError::tr("core.cube.dumpFailed"));
         }
-        let data = std::fs::read(&snapshot)?;
-        let is_complete = if is_hex {
+        cancel.check()?;
+        let incomplete = || OchetosError::tr("core.cube.incompleteFlashDump");
+        let data = read_firmware_bytes(&snapshot, (!is_hex).then_some(flash_bytes), incomplete)?;
+        if is_hex {
             let start = FirmwareImage::STANDARD_FLASH_START;
             let expected = start..(start + flash_bytes as u64);
-            FirmwareImage::from_bytes(&data, "hex", None)?.ranges() == vec![expected]
-        } else {
-            data.len() == flash_bytes
-        };
-        if !is_complete {
-            return Err(OchetosError::tr("core.cube.incompleteFlashDump"));
+            if FirmwareImage::from_bytes(&data, "hex", None)?.ranges() != [expected] {
+                return Err(incomplete());
+            }
         }
         cancel.check()?;
         atomic_write_bytes(destination, &data)?;

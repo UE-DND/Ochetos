@@ -334,23 +334,24 @@ fn programmer_reads_chip_option_bytes_dumps_flash_and_enforces_dump_completeness
         .unwrap();
     assert_eq!(dumped, 1024 * 1024);
 
-    let trunc_cli = support::mock_cube_cli(
-        &cube_home,
-        HashMap::from([("MOCK_TRUNCATED_DUMP".into(), "1".into())]),
-    );
-    let trunc_prog = test_programmer(trunc_cli);
-    assert!(
-        trunc_prog
+    for mode in ["MOCK_TRUNCATED_DUMP", "MOCK_OVERSIZED_DUMP"] {
+        let cli = support::mock_cube_cli(&cube_home, HashMap::from([(mode.into(), "1".into())]));
+        let error = test_programmer(cli)
             .dump_flash(
                 &ChipConnection::Swd(probe.clone()),
                 &chip,
-                &tmp.0.join("short.bin"),
+                &dump_ok,
                 &FlashOptions::default(),
                 &cancel,
                 &log,
             )
-            .is_err()
-    );
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            ochetos_core::l10n::tr("core.cube.incompleteFlashDump")
+        );
+        assert_eq!(fs::read(&dump_ok).unwrap(), vec![0xA5; dumped]);
+    }
 
     // Timeout preserves partial stderr diagnostics
     let slow_cli = support::mock_cube_cli(

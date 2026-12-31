@@ -144,7 +144,7 @@
   "core.cube.downloadFailed": "STM32CubeCLI 下载失败，请检查网络连接后重试。",
   "core.cube.dumpFailed": "读取内部 Flash 失败。请检查芯片读保护状态或查看日志。",
   "core.cube.eraseUnconfirmed": "未能确认整片 Flash 已擦除。请查看日志。",
-  "core.cube.incompleteFlashDump": "备份未覆盖目标芯片的完整内部 Flash。",
+  "core.cube.incompleteFlashDump": "备份大小或地址范围与目标芯片的内部 Flash 不符。目标文件未更改。",
   "core.cube.installInProgress": "CubeCLI 正在安装。",
   "core.cube.installedBootstrapLog": "已安装 STM32CubeCLI {0}",
   "core.cube.installingBundlesLog": "正在安装组件：{0}",

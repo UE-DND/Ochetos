@@ -312,8 +312,10 @@ fn main() {
         }
         if let Some(u_pos) = args.iter().position(|a| a == "--upload") {
             let out_path = PathBuf::from(&args[u_pos + 3]);
-            if std::env::var("MOCK_TRUNCATED_DUMP").ok().as_deref() == Some("1") {
+            if std::env::var_os("MOCK_TRUNCATED_DUMP").is_some() {
                 fs::write(out_path, b"short").unwrap();
+            } else if std::env::var_os("MOCK_OVERSIZED_DUMP").is_some() {
+                fs::File::create(out_path).unwrap().set_len(64 * 1024 * 1024 + 1).unwrap();
             } else {
                 fs::write(out_path, vec![0xA5u8; 1024 * 1024]).unwrap();
             }

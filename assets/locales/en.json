@@ -144,7 +144,7 @@
   "core.cube.downloadFailed": "Failed to download STM32CubeCLI. Check the network connection and try again.",
   "core.cube.dumpFailed": "Reading internal Flash failed. Check read protection or see the log.",
   "core.cube.eraseUnconfirmed": "Full Flash erase was not confirmed. See the log for details.",
-  "core.cube.incompleteFlashDump": "The backup does not cover the target’s full internal Flash.",
+  "core.cube.incompleteFlashDump": "The backup size or address range doesn’t match the target’s internal Flash. The destination file is unchanged.",
   "core.cube.installInProgress": "CubeCLI installation is already running.",
   "core.cube.installedBootstrapLog": "Installed STM32CubeCLI {0}",
   "core.cube.installingBundlesLog": "Installing components: {0}",
