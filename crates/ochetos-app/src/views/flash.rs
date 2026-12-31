@@ -5,7 +5,7 @@ use crate::{
     workspace::{PendingSafetyAction, Target, Workspace},
 };
 use gpui_kit::{
-    AnyElement, App, Entity, ExternalPaths,
+    AnyElement, App, Entity, ExternalPaths, Role,
     assets::IconName,
     component::{
         ActiveTheme, Disableable as _, Sizable as _,
@@ -13,6 +13,7 @@ use gpui_kit::{
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
         separator::Separator,
+        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -20,6 +21,8 @@ use gpui_kit::{
     px,
 };
 use ochetos_core::{l10n, stm32_workflow::WorkflowAction};
+
+/// Shows the standalone target and the selected firmware.
 pub fn render(
     ws: &Workspace,
     ws_entity: &Entity<Workspace>,
@@ -39,9 +42,15 @@ pub fn render(
         .filter(|port| conflict.is_some() && ws.monitor_owner(port).is_some());
     let file = ws.flash.file.clone();
     let has_file = file.is_some();
-    let file_label = file
-        .as_ref()
-        .map_or_else(|| l10n::tr("flash.dropFile"), |p| p.display().to_string());
+    let file_label = file.as_ref().map_or_else(
+        || l10n::tr("flash.dropFile"),
+        |p| {
+            p.file_name()
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        },
+    );
     let can_flash = ws.can_program(Target::Flash);
     let actions = h_flex()
         .gap(px(6.))
@@ -238,7 +247,16 @@ pub fn render(
                                     d.text_size(type_scale::BODY)
                                         .text_color(cx.theme().muted_foreground)
                                 })
-                                .child(file_label),
+                                .child(file_label)
+                                .id("firmware-path")
+                                .when_some(ws.flash.file.as_ref(), |d, path| {
+                                    let path = path.display().to_string();
+                                    d.role(Role::Label).aria_value(path.clone()).tooltip(
+                                        move |window, cx| {
+                                            Tooltip::new(path.clone()).build(window, cx)
+                                        },
+                                    )
+                                }),
                         ),
                 )
                 .child(
@@ -332,36 +350,29 @@ pub fn render(
         .into_any_element()
 }
 
+/// Select a single dropped file or prepare it for confirmation on a project target.
 pub(super) fn drop_firmware(
     ws_drop: &Entity<Workspace>,
     pid: Target,
     paths: &ExternalPaths,
     cx: &mut gpui_kit::App,
 ) {
-    if let Some(first) = paths.0.iter().find(|p| {
-        p.extension().is_some_and(|e| {
-            e.eq_ignore_ascii_case("elf")
-                || e.eq_ignore_ascii_case("axf")
-                || e.eq_ignore_ascii_case("out")
-                || e.eq_ignore_ascii_case("hex")
-                || e.eq_ignore_ascii_case("bin")
-        })
-    }) {
-        let file = first.clone();
-        ws_drop.update(cx, |w, cx| {
-            if pid == Target::Flash {
-                return w.select_firmware(file, cx);
-            }
-            w.request_confirmed_safety_action(
-                pid,
-                PendingSafetyAction::FlashFile {
-                    file,
-                    standalone: true,
-                },
-                cx,
-            );
-        });
-    }
+    ws_drop.update(cx, |w, cx| {
+        let [file] = paths.0.as_slice() else {
+            return w.report_error(l10n::tr("flash.singleFile"), cx);
+        };
+        if pid == Target::Flash {
+            return w.select_firmware(file.clone(), cx);
+        }
+        w.request_confirmed_safety_action(
+            pid,
+            PendingSafetyAction::FlashFile {
+                file: file.clone(),
+                standalone: true,
+            },
+            cx,
+        );
+    });
 }
 
 /// Reset is a maintenance action on the selected standalone target.

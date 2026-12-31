@@ -6,6 +6,7 @@ use super::{
     WorkflowContext, WorkflowEvent, WorkflowInteraction, WorkflowOutcome, WorkflowStage, Workspace,
     WorkspaceEventTx, l10n, select_connection_from_inventory, theme, uart_port,
 };
+use ochetos_core::firmware_image::FirmwareInput;
 
 impl Workspace {
     fn check_connection(
@@ -208,6 +209,9 @@ impl Workspace {
 
     /// Select a file without starting identification or changing project settings.
     pub fn select_firmware(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        if !FirmwareInput::supports(&path) {
+            return self.report_error(l10n::tr("core.image.unsupportedFormat"), cx);
+        }
         self.flash.file = Some(path);
         self.navigate(Page::Flash, cx);
     }
@@ -228,21 +232,17 @@ impl Workspace {
         if self.busy() {
             return;
         }
-        let Some(cli) = self.cube_cli.clone() else {
-            return self.report_error(l10n::tr("core.workflow.requireCube"), cx);
-        };
         if let PendingSafetyAction::FlashFile {
             file,
             standalone: true,
         } = &action
-            && !file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                ["bin", "elf", "axf", "hex", "out"]
-                    .iter()
-                    .any(|fmt| e.eq_ignore_ascii_case(fmt))
-            })
+            && !FirmwareInput::supports(file)
         {
-            return self.report_error(l10n::tr("core.image.invalidFile"), cx);
+            return self.report_error(l10n::tr("core.image.unsupportedFormat"), cx);
         }
+        let Some(cli) = self.cube_cli.clone() else {
+            return self.report_error(l10n::tr("core.workflow.requireCube"), cx);
+        };
         let conn = match self.resolve_connection(target) {
             Ok((c, _)) => c,
             Err(e) => return self.report_error(e, cx),
