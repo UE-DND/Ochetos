@@ -458,6 +458,24 @@ pub fn run(
     }
 }
 
+fn output_prefix(text: &str, format: SerialFormat, remaining: usize) -> &str {
+    if text.len() <= remaining {
+        return text;
+    }
+    let cut = text.floor_char_boundary(remaining);
+    let prefix = &text[..cut];
+    if format == SerialFormat::Text {
+        return prefix;
+    }
+    // SerialHexView emits ASCII byte pairs separated by spaces or line breaks.
+    if prefix.ends_with(|c: char| c.is_ascii_hexdigit()) && text.as_bytes()[cut].is_ascii_hexdigit()
+    {
+        prefix[..cut - 1].trim_suffix(' ')
+    } else {
+        prefix.trim_suffix(' ')
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn monitor_open(
     open: OpenSerial,
@@ -542,9 +560,9 @@ fn monitor_open(
             }
             OutputMode::Json if !json_truncated => {
                 let remaining = max_json_bytes.saturating_sub(json_output.len());
-                let cut = text.floor_char_boundary(remaining.min(text.len()));
-                json_output.push_str(&text[..cut]);
-                json_truncated = cut < text.len();
+                let prefix = output_prefix(text, format, remaining);
+                json_output.push_str(prefix);
+                json_truncated = prefix.len() < text.len();
             }
             OutputMode::Json => {}
             OutputMode::Human => {
@@ -933,6 +951,20 @@ mod tests {
         let mut window = MatchWindow::default();
         assert!(!stop.matches(&mut window, &chunk.replace('测', "\n")));
         assert!(stop.matches(&mut window, "done"));
+    }
+
+    #[test]
+    fn json_limits_keep_codepoints_and_complete_hex_bytes_across_reads() {
+        assert_eq!(output_prefix("a界b", SerialFormat::Text, 3), "a");
+        let mut hex = SerialHexView::new();
+        let head = hex.append(&[0xaa, 0x12]);
+        let next = hex.append(&[0xf0, 0x00]);
+        for (n, expected) in ["", "", "AA", "AA", "AA", "AA 12"].into_iter().enumerate() {
+            assert_eq!(output_prefix(&head, SerialFormat::Hex, n), expected);
+        }
+        assert_eq!(output_prefix(&next, SerialFormat::Hex, 2), "");
+        assert_eq!(output_prefix(&next, SerialFormat::Hex, 5), " F0");
+        assert_eq!(output_prefix("FF\nBB", SerialFormat::Hex, 4), "FF\n");
     }
 
     #[test]
