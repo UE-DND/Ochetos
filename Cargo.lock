@@ -5264,7 +5264,7 @@ dependencies = [
 
 [[package]]
 name = "ochetos-app"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "alacritty_terminal",
  "directories",
@@ -5281,7 +5281,7 @@ dependencies = [
 
 [[package]]
 name = "ochetos-cli"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "clap",
  "dunce",
@@ -5295,7 +5295,7 @@ dependencies = [
 
 [[package]]
 name = "ochetos-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "core-foundation",
@@ -5325,7 +5325,7 @@ dependencies = [
 
 [[package]]
 name = "ochetos-workbench"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "regex",
  "serde",
