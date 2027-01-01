@@ -4,7 +4,7 @@ use crate::args::{
 };
 use crate::commands::{ensure_tools, flash_options, inst_cube};
 use crate::output::{
-    CommandFailure, OutputMode, check_output, emit_event, insert_opt, serial_device_json,
+    CommandFailure, OutputMode, check_stdout, emit_event, insert_opt, serial_device_json,
 };
 use crate::target::resolve_flash_connection;
 use ochetos_core::cli_support::read_line_cancellable;
@@ -144,7 +144,7 @@ impl PendingSerialMonitor {
         cancel: &CancelToken,
     ) -> std::result::Result<Value, CommandFailure> {
         cancel.check()?;
-        check_output()?;
+        check_stdout()?;
         let open = match self.open {
             Some(already) => already,
             None => OpenSerial::open(self.device, &self.settings)?,
@@ -426,9 +426,7 @@ pub fn run(
                     let interaction = ResetInteraction { connection };
                     let log: ToolLog = Arc::new(move |chunk: &str| {
                         if mode == OutputMode::Human && !quiet {
-                            let mut err = std::io::stderr().lock();
-                            let _ = write!(err, "{chunk}");
-                            let _ = err.flush();
+                            crate::output::write_stderr(format_args!("{chunk}"));
                         }
                     });
                     STM32Workflow::new().execute(
@@ -499,7 +497,7 @@ fn monitor_open(
     let mut tx_bytes = 0usize;
     let mut send = |payload: &[u8]| -> Result<()> {
         cancel.check()?;
-        check_output()?;
+        check_stdout()?;
         conn.send_cancellable(payload, cancel)?;
         tx_bytes = tx_bytes.saturating_add(payload.len());
         if mode == OutputMode::Jsonl {
@@ -588,7 +586,7 @@ fn monitor_open(
         if cancel.is_cancelled() {
             break Err(OchetosError::Cancelled);
         }
-        if let Err(err) = check_output() {
+        if let Err(err) = check_stdout() {
             break Err(err);
         }
         if overflow.load(Ordering::Relaxed) {
@@ -664,7 +662,7 @@ fn monitor_open(
     batch.flush();
     let stop_reason = stop_reason?;
     tail_result?;
-    check_output()?;
+    check_stdout()?;
     cancel.check()?;
     let mut payload = serde_json::Map::new();
     payload.insert("port".into(), json!(conn.device.id));

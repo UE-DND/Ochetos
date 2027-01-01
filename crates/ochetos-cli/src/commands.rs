@@ -5,7 +5,7 @@ use crate::args::{
 use crate::output::{
     CommandFailure, DiagnosticJson, OutputMode, chip_json, connection_json, connection_probe_sn,
     devices_json, emit_event, flash_progress_json, insert_opt, option_bytes_json, stage_name,
-    tool_status_json,
+    tool_status_json, write_stderr, write_stdout,
 };
 use crate::serial::PendingSerialMonitor;
 use crate::target::{identify_and_confirm, resolve_flash_connection};
@@ -31,7 +31,6 @@ use ochetos_workbench::{AnsiStreamParser, BuildDiagnosticLocation};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -41,6 +40,12 @@ const MAX_LOG_TAIL_BYTES: usize = 4096;
 const MAX_LOG_TAIL_LINES: usize = 30;
 
 pub type CmdResult = std::result::Result<(&'static str, Value), CommandFailure>;
+
+macro_rules! output_line {
+    ($($args:tt)*) => {
+        write_stdout(format_args!("{}\n", format_args!($($args)*)))
+    };
+}
 
 fn with_cmd<T>(
     command: &'static str,
@@ -76,7 +81,7 @@ pub fn version(global: &GlobalArgs, mode: OutputMode) -> CmdResult {
     let cube_installed = with_cmd("version", inst.cli())?.is_some();
     let ver = env!("CARGO_PKG_VERSION");
     if mode == OutputMode::Human {
-        println!("Ochetos {ver} – {exe}");
+        output_line!("Ochetos {ver} – {exe}");
     }
     Ok((
         "version",
@@ -137,28 +142,28 @@ pub fn status(
     };
 
     if mode == OutputMode::Human {
-        println!("Ochetos {ver} – {exe}");
-        println!("toolchainDir: {}", inst.directory.display());
+        output_line!("Ochetos {ver} – {exe}");
+        output_line!("toolchainDir: {}", inst.directory.display());
         if let Some(ref st) = tool_status {
-            println!(
+            output_line!(
                 "buildReady: {}\nprogrammerReady: {}",
                 st.build_issue.is_none(),
                 st.programmer_issue.is_none(),
             );
             if let Some(ref issue) = st.build_issue {
-                println!("buildIssue: {issue}");
+                output_line!("buildIssue: {issue}");
             }
             if let Some(ref issue) = st.programmer_issue {
-                println!("programmerIssue: {issue}");
+                output_line!("programmerIssue: {issue}");
             }
         } else {
-            println!("cubeInstalled: false");
+            output_line!("cubeInstalled: false");
         }
         print_devices_human(&probes, &dfu, &serial);
         if let Some((ref dir, ref presets)) = project_info {
-            println!("project: {}", dir.display());
+            output_line!("project: {}", dir.display());
             if !presets.is_empty() {
-                println!("presets: {}", presets.join(", "));
+                output_line!("presets: {}", presets.join(", "));
             }
         }
     }
@@ -222,21 +227,21 @@ fn print_devices_human(
     serial: &[ochetos_core::hardware::SerialDevice],
 ) {
     for p in probes {
-        println!(
+        output_line!(
             "swd\t{}\t{}",
             p.serial_number.as_deref().unwrap_or("-"),
             p.label
         );
     }
     for d in dfu {
-        println!(
+        output_line!(
             "dfu\t{}\t{}",
             d.serial_number.as_deref().unwrap_or("-"),
             d.label
         );
     }
     for s in serial {
-        println!("serial\t{}\t{}", s.id, s.label);
+        output_line!("serial\t{}\t{}", s.id, s.label);
     }
 }
 
@@ -252,7 +257,7 @@ pub fn tools(
             let cli = with_cmd("tools.status", inst.cli())?;
             let Some(cli) = cli else {
                 if mode == OutputMode::Human {
-                    println!("CubeCLI: missing ({})", inst.directory.display());
+                    output_line!("CubeCLI: missing ({})", inst.directory.display());
                 }
                 return Ok((
                     "tools.status",
@@ -264,17 +269,17 @@ pub fn tools(
             };
             let status = with_cmd("tools.status", cli.tool_status(cancel))?;
             if mode == OutputMode::Human {
-                println!(
+                output_line!(
                     "toolchainDir: {}\nbuildReady: {}\nprogrammerReady: {}",
                     inst.directory.display(),
                     status.build_issue.is_none(),
                     status.programmer_issue.is_none(),
                 );
                 if let Some(ref issue) = status.build_issue {
-                    println!("buildIssue: {issue}");
+                    output_line!("buildIssue: {issue}");
                 }
                 if let Some(ref issue) = status.programmer_issue {
-                    println!("programmerIssue: {issue}");
+                    output_line!("programmerIssue: {issue}");
                 }
             }
             Ok((
@@ -295,7 +300,7 @@ pub fn tools(
             let cli = with_cmd("tools.install", inst_cube(global))?;
             let status = with_cmd("tools.install", cli.tool_status(cancel))?;
             if mode == OutputMode::Human && !global.quiet {
-                println!(
+                output_line!(
                     "{}",
                     l10n::tr_args("cli.toolsReady", &[&inst.directory.display().to_string()])
                 );
@@ -323,16 +328,16 @@ pub fn tools(
                         CommandFailure::from_error(OchetosError::Io(e.to_string()))
                             .with_command("tools.env")
                     })?;
-                    println!("{text}");
+                    output_line!("{text}");
                 }
                 EnvFormat::Shell if mode == OutputMode::Human => {
                     for (k, v) in sorted_entries(&additions) {
-                        println!("export {k}='{}'", v.replace('\'', "'\\''"));
+                        output_line!("export {k}='{}'", v.replace('\'', "'\\''"));
                     }
                 }
                 EnvFormat::Powershell if mode == OutputMode::Human => {
                     for (k, v) in sorted_entries(&additions) {
-                        println!("$env:{k} = '{}'", v.replace('\'', "''"));
+                        output_line!("$env:{k} = '{}'", v.replace('\'', "''"));
                     }
                 }
                 EnvFormat::Json | EnvFormat::Shell | EnvFormat::Powershell => {}
@@ -358,7 +363,7 @@ pub fn project(
             let presets = with_cmd("project.presets", CMakeBuild::project_presets(&dir))?;
             if mode == OutputMode::Human {
                 for p in &presets {
-                    println!("{p}");
+                    output_line!("{p}");
                 }
             }
             Ok((
@@ -412,10 +417,10 @@ pub fn project(
                     .with_data(Value::Object(data)));
             }
             if mode == OutputMode::Human && configure_fresh.is_none() {
-                println!("presets: {}", snap.presets.join(", "));
-                println!("targets: {}", snap.targets.join(", "));
+                output_line!("presets: {}", snap.presets.join(", "));
+                output_line!("targets: {}", snap.targets.join(", "));
             } else if mode == OutputMode::Human && !global.quiet {
-                println!(
+                output_line!(
                     "{}",
                     l10n::tr_args("cli.configured", &[&dir.display().to_string()])
                 );
@@ -442,7 +447,7 @@ pub fn project(
             match result {
                 Ok(WorkflowOutcome::Built(path)) => {
                     if mode == OutputMode::Human && !global.quiet {
-                        println!("{}", path.display());
+                        output_line!("{}", path.display());
                     }
                     let mut data = serde_json::Map::new();
                     data.insert("project".into(), json!(dir.display().to_string()));
@@ -620,7 +625,7 @@ pub fn project(
                 attach_log_tail(failure, mode, global.quiet, &logs)
             })?;
             if mode == OutputMode::Human && !global.quiet {
-                println!("Flashed {} to {}", elf.display(), confirmed.chip.id_label());
+                output_line!("Flashed {} to {}", elf.display(), confirmed.chip.id_label());
             }
             let serial_data = if let Some(mon) = pending_monitor {
                 Some(with_cmd(cmd, mon.finish(mode, cancel)).map_err(|failure| {
@@ -686,7 +691,7 @@ pub fn flash(
             )
             .map_err(|f| attach_log_tail(f, mode, global.quiet, &logs))?;
             if mode == OutputMode::Human {
-                println!("{} ({})", chip.title(), chip.details());
+                output_line!("{} ({})", chip.title(), chip.details());
             }
             Ok((
                 cmd,
@@ -789,7 +794,7 @@ pub fn flash(
             with_cmd(cmd, flash_res).map_err(|f| attach_log_tail(f, mode, global.quiet, &logs))?;
             let snap = std::mem::take(&mut *state.lock().unwrap_or_else(PoisonError::into_inner));
             if mode == OutputMode::Human && !global.quiet {
-                println!(
+                output_line!(
                     "Flashed {} to {}",
                     file.display(),
                     confirmed.chip.id_label()
@@ -856,7 +861,7 @@ pub fn flash(
             );
             with_cmd(cmd, result).map_err(|f| attach_snap_tail(f, &snap))?;
             if mode == OutputMode::Human && !global.quiet {
-                println!("{}", l10n::tr("cli.targetReset"));
+                output_line!("{}", l10n::tr("cli.targetReset"));
             }
             Ok((cmd, json!({ "connection": connection_json(&connection) })))
         }
@@ -908,7 +913,7 @@ pub fn flash(
             );
             with_cmd(cmd, result).map_err(|f| attach_snap_tail(f, &snap))?;
             if mode == OutputMode::Human && !global.quiet {
-                println!(
+                output_line!(
                     "{}",
                     l10n::tr_args("cli.flashErased", &[&confirmed.chip.id_label()])
                 );
@@ -958,7 +963,7 @@ pub fn flash(
             match outcome {
                 WorkflowOutcome::FlashDumped { path, bytes } => {
                     if mode == OutputMode::Human && !global.quiet {
-                        println!(
+                        output_line!(
                             "{}",
                             l10n::tr_args(
                                 "cli.flashDumped",
@@ -1001,7 +1006,7 @@ pub fn flash(
             )
             .map_err(|f| attach_log_tail(f, mode, global.quiet, &logs))?;
             if mode == OutputMode::Human {
-                print!("{}", info.raw_output);
+                write_stdout(format_args!("{}", info.raw_output));
             }
             Ok((
                 cmd,
@@ -1152,7 +1157,7 @@ pub fn skill(action: SkillAction, mode: OutputMode) -> CmdResult {
         SkillAction::Path { target } => {
             let dir = with_cmd("skill.path", skill_target_dir(target.to_core()))?;
             if mode == OutputMode::Human {
-                println!("{}", dir.display());
+                output_line!("{}", dir.display());
             }
             Ok(("skill.path", json!({ "path": dir.display().to_string() })))
         }
@@ -1162,7 +1167,7 @@ pub fn skill(action: SkillAction, mode: OutputMode) -> CmdResult {
                 SkillFile::Contract => SKILL_CONTRACT_MD,
             };
             if mode == OutputMode::Human {
-                print!("{content}");
+                write_stdout(format_args!("{content}"));
             }
             Ok((
                 "skill.print",
@@ -1183,7 +1188,7 @@ pub fn skill(action: SkillAction, mode: OutputMode) -> CmdResult {
             let source = with_cmd("skill.install", require_bundled_skill())?;
             with_cmd("skill.install", install_skill(&dest, &source, force))?;
             if mode == OutputMode::Human {
-                println!(
+                output_line!(
                     "{}",
                     l10n::tr_args(
                         "cli.skillInstalled",
@@ -1224,7 +1229,7 @@ pub fn skill(action: SkillAction, mode: OutputMode) -> CmdResult {
                 } else {
                     "cli.skillNotInstalled"
                 };
-                println!("{}", l10n::tr_args(key, &[&dest.display().to_string()]));
+                output_line!("{}", l10n::tr_args(key, &[&dest.display().to_string()]));
             }
             Ok((
                 "skill.uninstall",
@@ -1801,13 +1806,9 @@ fn make_stream_sink(
             emit_event(mode, "log", Value::Object(payload));
         } else if mode == OutputMode::Human && (!quiet || is_stdout) {
             if is_stdout {
-                let mut out = std::io::stdout().lock();
-                let _ = write!(out, "{chunk}");
-                let _ = out.flush();
+                write_stdout(format_args!("{chunk}"));
             } else {
-                let mut err = std::io::stderr().lock();
-                let _ = write!(err, "{chunk}");
-                let _ = err.flush();
+                write_stderr(format_args!("{chunk}"));
             }
         }
         let keep_tail = mode == OutputMode::Json || (mode == OutputMode::Jsonl && quiet);

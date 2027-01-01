@@ -680,7 +680,7 @@ fn invalid_monitor_baud_fails_before_build_or_firmware_access() {
 
 #[test]
 fn a_closed_output_pipe_cannot_report_success_or_mask_an_argument_error() {
-    for flag in ["--json", "--jsonl"] {
+    for flag in ["--json", "--jsonl", "-q"] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let result = ochetos_bin()

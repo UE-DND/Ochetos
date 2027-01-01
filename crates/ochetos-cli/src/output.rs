@@ -155,7 +155,7 @@ pub fn emit_success(mode: OutputMode, command: &str, data: &Value) {
 
 /// Preserve the command error on stderr if its structured output pipe has closed.
 pub fn emit_failure(mode: OutputMode, failure: &CommandFailure) {
-    if mode == OutputMode::Human || OUTPUT_ERROR.get().is_some() {
+    if mode == OutputMode::Human || STDOUT_ERROR.get().is_some() {
         let _ = writeln!(std::io::stderr(), "{}", failure.error);
         return;
     }
@@ -174,7 +174,7 @@ pub fn emit_failure(mode: OutputMode, failure: &CommandFailure) {
     }
     obj.insert("error".into(), err_json);
     write_json_line(&Value::Object(obj));
-    if OUTPUT_ERROR.get().is_some() {
+    if STDOUT_ERROR.get().is_some() {
         let _ = writeln!(std::io::stderr(), "{}", failure.error);
     }
 }
@@ -202,22 +202,45 @@ pub fn error_json(err: &OchetosError) -> Value {
     Value::Object(obj)
 }
 
-// The CLI runs one command per process. Tool log callbacks can write on other
-// threads and return (), so retain the first failure until the command can report it.
-static OUTPUT_ERROR: OnceLock<OchetosError> = OnceLock::new();
+// Tool callbacks run on worker threads. A broken pipe must not suppress the other stream.
+static STDOUT_ERROR: OnceLock<OchetosError> = OnceLock::new();
+static STDERR_ERROR: OnceLock<OchetosError> = OnceLock::new();
 
-/// Check for a failed structured output stream without interrupting a flash in progress.
+/// Stop streaming serial data only when the receiving pipe has closed.
+pub fn check_stdout() -> ochetos_core::error::Result<()> {
+    STDOUT_ERROR.get().cloned().map_or(Ok(()), Err)
+}
+
+/// Check both streams before programming or reporting command success.
 pub fn check_output() -> ochetos_core::error::Result<()> {
-    OUTPUT_ERROR.get().cloned().map_or(Ok(()), Err)
+    check_stdout()?;
+    STDERR_ERROR.get().cloned().map_or(Ok(()), Err)
 }
 
 fn write_json_line(value: &Value) {
-    if OUTPUT_ERROR.get().is_some() {
+    write_stdout(format_args!("{value}\n"));
+}
+
+/// Write command results and retain any output failure for the exit status.
+pub fn write_stdout(args: std::fmt::Arguments<'_>) {
+    write_output(std::io::stdout().lock(), args, &STDOUT_ERROR);
+}
+
+/// Write tool diagnostics independently of the command result stream.
+pub fn write_stderr(args: std::fmt::Arguments<'_>) {
+    write_output(std::io::stderr().lock(), args, &STDERR_ERROR);
+}
+
+fn write_output(
+    mut out: impl Write,
+    args: std::fmt::Arguments<'_>,
+    error: &OnceLock<OchetosError>,
+) {
+    if error.get().is_some() {
         return;
     }
-    let mut out = std::io::stdout().lock();
-    if let Err(err) = writeln!(out, "{value}").and_then(|()| out.flush()) {
-        OUTPUT_ERROR.get_or_init(|| {
+    if let Err(err) = out.write_fmt(args).and_then(|()| out.flush()) {
+        error.get_or_init(|| {
             OchetosError::coded_args(ErrorCode::Io, "cli.outputFailed", &[&err.to_string()])
         });
     }
