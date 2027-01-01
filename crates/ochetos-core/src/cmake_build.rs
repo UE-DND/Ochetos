@@ -2,7 +2,7 @@ use crate::atomic_write_bytes;
 use crate::command_runner::{CancelToken, ToolLog};
 use crate::cube_bundles::{CubeBuildRuntime, CubeBundle, numeric_compare};
 use crate::cube_cli::CubeCLI;
-use crate::cube_installation::{is_strict_subpath, path_is_contained, sha256_file};
+use crate::cube_installation::{is_executable_file, is_strict_subpath, sha256_file};
 use crate::error::{ErrorCode, OchetosError, Result, ok_if_found};
 use crate::l10n;
 use crate::project::{CMakeSettings, ProjectConfiguration};
@@ -46,6 +46,7 @@ impl CMakeBuild {
     const PRESET_FILENAMES: [&'static str; 2] = ["CMakePresets.json", "CMakeUserPresets.json"];
     const OWNERSHIP_FILE: &'static str = ".ochetos-project";
 
+    /// Returns the default per-user build cache root.
     #[must_use]
     pub fn default_cache() -> PathBuf {
         directories::BaseDirs::new().map_or_else(
@@ -63,6 +64,7 @@ impl CMakeBuild {
         )
     }
 
+    /// Uses the supplied cache root for configuration and cleanup.
     pub fn new(cache: impl Into<PathBuf>) -> Self {
         Self {
             cache: cache.into(),
@@ -104,6 +106,7 @@ impl CMakeBuild {
         Ok(Self::sorted_presets(&names))
     }
 
+    /// Deduplicates presets and sorts them naturally with Debug first.
     #[must_use]
     pub fn sorted_presets(names: &[String]) -> Vec<String> {
         let mut unique: Vec<String> = names
@@ -123,6 +126,7 @@ impl CMakeBuild {
         unique
     }
 
+    /// Preserves the configured preset or optionally chooses the preferred default.
     #[must_use]
     pub fn select_preset(
         names: &[String],
@@ -139,6 +143,7 @@ impl CMakeBuild {
         (sorted, selected)
     }
 
+    /// Keeps a valid target and only selects an unambiguous replacement.
     #[must_use]
     pub fn select_target(
         selected: Option<&str>,
@@ -156,6 +161,7 @@ impl CMakeBuild {
         None
     }
 
+    /// Discovers executable targets when a preset or toolchain is available.
     #[expect(clippy::too_many_arguments)]
     pub fn discover_targets(
         &self,
@@ -184,6 +190,7 @@ impl CMakeBuild {
             return Ok(None);
         }
 
+        cancel.check()?;
         will_configure();
         let selection = self.configure(
             project,
@@ -197,6 +204,7 @@ impl CMakeBuild {
         Ok(Some(selection))
     }
 
+    /// Lists visible configure presets through the managed `CMake` executable.
     pub fn presets(
         &self,
         project: &Path,
@@ -230,6 +238,7 @@ impl CMakeBuild {
         Ok(out)
     }
 
+    /// Configures a project in its own cache and reads the generated target model.
     #[expect(clippy::too_many_arguments)]
     pub fn configure(
         &self,
@@ -241,6 +250,7 @@ impl CMakeBuild {
         cancel: &CancelToken,
         log: &ToolLog,
     ) -> Result<BuildSelection> {
+        cancel.check()?;
         let project = dunce::canonicalize(project)?;
         let toolchain = if options.configure_preset.is_some() {
             None
@@ -258,7 +268,7 @@ impl CMakeBuild {
         };
 
         let runtime = cli.build_runtime(cancel)?;
-        let directory = self.build_directory(
+        let key = Self::cache_key(
             &project,
             options,
             toolchain.as_deref(),
@@ -270,10 +280,9 @@ impl CMakeBuild {
 
         std::fs::create_dir_all(&self.cache)?;
         let cache_root = dunce::canonicalize(&self.cache)?;
-        let dir_name = directory
-            .file_name()
-            .ok_or_else(|| OchetosError::tr("core.cmake.invalidCacheDirectory"))?;
-        let expected_dir = cache_root.join(dir_name);
+        // A relative CLI cache path is relative to Ochetos, while CMake runs in
+        // the imported project. Pass the same absolute path to both processes.
+        let directory = cache_root.join(key);
 
         let api = directory.join(".cmake").join("api").join("v1");
         let reply = api.join("reply");
@@ -282,14 +291,13 @@ impl CMakeBuild {
 
         // Check each existing ancestor before creating any directories. Checking
         // only the final query path would already have written through a link.
-        let expected_api = expected_dir.join(".cmake/api/v1");
         for path in [
-            expected_dir.clone(),
-            expected_dir.join(".cmake"),
-            expected_dir.join(".cmake/api"),
-            expected_api.clone(),
-            expected_api.join("query"),
-            expected_api.join("reply"),
+            directory.clone(),
+            directory.join(".cmake"),
+            directory.join(".cmake/api"),
+            api,
+            query.clone(),
+            reply.clone(),
         ] {
             if let Some(meta) = ok_if_found(path.symlink_metadata())?
                 && (!meta.is_dir() || dunce::canonicalize(&path)? != path)
@@ -298,30 +306,40 @@ impl CMakeBuild {
             }
         }
         let owner = Self::cached_project_path(&directory)?;
-        if owner
-            .as_ref()
-            .is_some_and(|path| !paths_equal(path, &project))
+        if let Some(path) = &owner
+            && path != &project
+        {
+            return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
+        }
+        // Never adopt an unrelated directory just because its name matches the key.
+        if owner.is_none()
+            && let Some(mut entries) = ok_if_found(std::fs::read_dir(&directory))?
+            && entries.next().transpose()?.is_some()
         {
             return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
         }
         if prefer_cached
             && !fresh
             && owner.is_some()
+            && let Some(meta) = ok_if_found(input_stamp.symlink_metadata())?
+            && meta.is_file()
+            && meta.len() == 32
             && let Some(cached_stamp) = ok_if_found(std::fs::read(&input_stamp))?
             && let Some(index) = Self::file_api_index(&reply)?
             && Self::input_fingerprint(&index, &reply, &project, None, cancel)?.as_deref()
                 == Some(cached_stamp.as_slice())
         {
             cancel.check()?;
-            return Self::selection(&index.model, &reply, &project, &directory, &runtime);
+            return Self::selection(&index.model, &reply, &project, &directory, &runtime, cancel);
         }
 
         cancel.check()?;
-        std::fs::create_dir_all(&query)?;
+        std::fs::create_dir_all(&directory)?;
         atomic_write_bytes(
             &directory.join(Self::OWNERSHIP_FILE),
             project.to_string_lossy().as_bytes(),
         )?;
+        std::fs::create_dir_all(&query)?;
         for req in ["codemodel-v2", "toolchains-v1", "cmakeFiles-v1"] {
             atomic_write_bytes(&query.join(req), b"")?;
         }
@@ -363,13 +381,15 @@ impl CMakeBuild {
             .cli
             .run(&args, Some(&project), None, cancel, log)?
             .require_success(&l10n::tr("core.cmake.opConfigure"))?;
-        if ok_if_found(dunce::canonicalize(&reply))?
-            .is_some_and(|resolved| resolved != expected_api.join("reply"))
+        cancel.check()?;
+        if ok_if_found(dunce::canonicalize(&reply))?.is_some_and(|resolved| resolved != reply)
+            || Self::cached_project_path(&directory)?.as_ref() != Some(&project)
         {
             return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
         }
         let index = Self::require_file_api_index(&reply)?;
-        let selection = Self::selection(&index.model, &reply, &project, &directory, &runtime)?;
+        let selection =
+            Self::selection(&index.model, &reply, &project, &directory, &runtime, cancel)?;
         if let Some(stamp) =
             Self::input_fingerprint(&index, &reply, &project, Some(configure_started), cancel)?
         {
@@ -379,6 +399,7 @@ impl CMakeBuild {
         Ok(selection)
     }
 
+    /// Builds one discovered target and returns its verified output path.
     pub fn build(
         &self,
         target: &str,
@@ -386,6 +407,7 @@ impl CMakeBuild {
         cancel: &CancelToken,
         log: &ToolLog,
     ) -> Result<PathBuf> {
+        cancel.check()?;
         let Some(artifact) = (!target.starts_with('-'))
             .then(|| selection.artifacts.get(target))
             .flatten()
@@ -413,10 +435,17 @@ impl CMakeBuild {
         )?;
         result.require_success(&l10n::tr_args("core.cmake.opBuild", &[target]))?;
 
-        if path_is_contained(artifact, &selection.directory)
-            && std::fs::metadata(artifact).is_ok_and(|m| m.is_file())
-        {
-            return Ok(artifact.clone());
+        cancel.check()?;
+        if let Some(path) = ok_if_found(dunce::canonicalize(artifact))? {
+            if !is_strict_subpath(&path, &selection.directory) {
+                return Err(OchetosError::tr_args(
+                    "core.cmake.artifactOutsideBuildDir",
+                    &[target],
+                ));
+            }
+            if path.metadata()?.is_file() {
+                return Ok(artifact.clone());
+            }
         }
         Err(OchetosError::tr_args(
             "core.cmake.artifactNotFound",
@@ -429,8 +458,10 @@ impl CMakeBuild {
         cancel.check()?;
         let project_canon = dunce::canonicalize(project)?;
         self.remove_cache_entries(cancel, |path| {
-            Ok(Self::cached_project_path(path)?
-                .is_some_and(|cached| paths_equal(&cached, &project_canon)))
+            let Some(cached) = Self::cached_project_path(path)? else {
+                return Ok(false);
+            };
+            Ok(cached == project_canon)
         })?;
         Ok(())
     }
@@ -458,7 +489,9 @@ impl CMakeBuild {
             return Ok(0);
         };
 
-        let mut removed = 0;
+        // Validate the ownership of the entire selection before deleting the
+        // first directory. A conflicting marker must not cause a partial clean.
+        let mut selected = Vec::new();
         for entry in entries {
             cancel.check()?;
             let entry = entry?;
@@ -477,12 +510,14 @@ impl CMakeBuild {
                 continue;
             }
             if should_remove(&path)? {
-                cancel.check()?;
-                std::fs::remove_dir_all(&path)?;
-                removed += 1;
+                selected.push(path);
             }
         }
-        Ok(removed)
+        for path in &selected {
+            cancel.check()?;
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(selected.len())
     }
 
     fn cached_project_path(directory: &Path) -> Result<Option<PathBuf>> {
@@ -498,18 +533,33 @@ impl CMakeBuild {
                 return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
             }
             let contents = std::fs::read_to_string(file)?;
+            let mut homes = contents
+                .lines()
+                .filter_map(|line| line.strip_prefix(PREFIX));
             let path = if name == Self::OWNERSHIP_FILE {
                 Some(contents.as_str())
             } else {
-                contents.lines().find_map(|line| line.strip_prefix(PREFIX))
+                let first = homes.next();
+                if homes.next().is_some() {
+                    return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
+                }
+                first
             };
             let Some(path) = path.filter(|s| !s.trim().is_empty()).map(Path::new) else {
                 continue;
             };
-            if !path.is_absolute() || owner.as_ref().is_some_and(|p| !paths_equal(p, path)) {
+            if !path.is_absolute() {
                 return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
             }
-            owner.get_or_insert_with(|| path.to_owned());
+            let resolved =
+                ok_if_found(dunce::canonicalize(path))?.unwrap_or_else(|| path.to_owned());
+            if resolved == directory
+                || is_strict_subpath(&resolved, directory)
+                || owner.as_ref().is_some_and(|p| p != &resolved)
+            {
+                return Err(OchetosError::tr("core.cmake.invalidCacheDirectory"));
+            }
+            owner = Some(resolved);
         }
         Ok(owner)
     }
@@ -518,21 +568,28 @@ impl CMakeBuild {
         let Some(entries) = ok_if_found(std::fs::read_dir(reply))? else {
             return Ok(None);
         };
+        // CMake 4.1+ leaves the last successful index in place on failure.
+        // Compare the suffixes only, giving an error precedence on a tie.
         let mut latest = None;
         for entry in entries {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.starts_with("index-")
-                && Path::new(&name)
+            let Ok(name) = entry?.file_name().into_string() else {
+                continue;
+            };
+            let Some((kind, suffix)) = name.split_once('-') else {
+                continue;
+            };
+            if matches!(kind, "index" | "error")
+                && Path::new(suffix)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                && latest.as_ref().is_none_or(|previous| name > *previous)
             {
-                latest = Some(name);
+                latest = latest.max(Some((suffix.to_owned(), kind == "error")));
             }
         }
-        let Some(name) = latest else {
+        let Some((suffix, false)) = latest else {
             return Ok(None);
         };
+        let name = format!("index-{suffix}");
         let model: IndexJson = load_json(&Self::json_file(&name, reply)?)?;
         Ok(Some(IndexedModel { name, model }))
     }
@@ -548,20 +605,12 @@ impl CMakeBuild {
         unchanged_since: Option<SystemTime>,
         cancel: &CancelToken,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(reference) = index.model.reply.get("cmakeFiles-v1") else {
+        let Some(reference) = &index.model.reply.inputs else {
             return Ok(None);
         };
         let model: ConfigureInputsJson = load_json(&Self::json_file(&reference.json_file, reply)?)?;
-        let minor = model
-            .version
-            .get("minor")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| OchetosError::Io("missing cmakeFiles version.minor".into()))?;
-        if minor < 1
-            || model
-                .globs_dependent
-                .as_ref()
-                .is_some_and(|g| !g.is_empty())
+        if model.version.minor < 1
+            || !model.globs_dependent.is_empty()
             || model.inputs.is_empty()
             || Self::uses_included_presets(project)?
         {
@@ -625,8 +674,9 @@ impl CMakeBuild {
         project: &Path,
         directory: &Path,
         runtime: &CubeBuildRuntime,
+        cancel: &CancelToken,
     ) -> Result<BuildSelection> {
-        let generator = index_generator(index)?;
+        let generator = index.cmake.generator.name.as_str();
         if !matches!(generator, "Unix Makefiles" | "Ninja") {
             return Err(OchetosError::tr_args(
                 "core.cmake.unsupportedGenerator",
@@ -635,7 +685,8 @@ impl CMakeBuild {
         }
         let toolchains_ref = index
             .reply
-            .get("toolchains-v1")
+            .toolchains
+            .as_ref()
             .ok_or_else(|| OchetosError::tr("core.cmake.missingToolchains"))?;
         Self::validate_compilers(
             &Self::json_file(&toolchains_ref.json_file, reply)?,
@@ -644,37 +695,43 @@ impl CMakeBuild {
 
         let codemodel_ref = index
             .reply
-            .get("codemodel-v2")
+            .codemodel
+            .as_ref()
             .ok_or_else(|| OchetosError::tr("core.cmake.missingCodeModel"))?;
-        let model: serde_json::Value =
-            load_json(&Self::json_file(&codemodel_ref.json_file, reply)?)?;
-
+        let model: CodeModel = load_json(&Self::json_file(&codemodel_ref.json_file, reply)?)?;
         let mut artifacts = HashMap::new();
-        if let Some(targets_val) = model.pointer("/configurations/0/targets") {
-            let targets: Vec<CodeModelTargetJson> = serde_json::from_value(targets_val.clone())
-                .map_err(|e| OchetosError::Io(e.to_string()))?;
-            for target in &targets {
-                let def: serde_json::Value =
-                    load_json(&Self::json_file(&target.json_file, reply)?)?;
-                if def.get("type").and_then(serde_json::Value::as_str) == Some("EXECUTABLE")
-                    && let Some(art_str) = def
-                        .pointer("/artifacts/0/path")
-                        .and_then(serde_json::Value::as_str)
-                {
-                    let art_path = Path::new(art_str);
-                    let resolved = if art_path.is_absolute() {
-                        art_path.to_path_buf()
-                    } else {
-                        directory.join(art_path)
-                    };
-                    if !is_lexically_contained(&resolved, directory) {
-                        return Err(OchetosError::tr_args(
-                            "core.cmake.artifactOutsideBuildDir",
-                            &[&target.name],
-                        ));
-                    }
-                    artifacts.insert(target.name.clone(), resolved);
-                }
+        // Both supported generators are single-configuration generators.
+        let [config] = model.configurations.as_slice() else {
+            return Err(OchetosError::tr("core.cmake.missingCodeModel"));
+        };
+        for target in &config.targets {
+            cancel.check()?;
+            let def: TargetDefinition = load_json(&Self::json_file(&target.json_file, reply)?)?;
+            if def.name != target.name || def.id != target.id {
+                return Err(OchetosError::tr("core.cmake.missingCodeModel"));
+            }
+            if def.kind != "EXECUTABLE" {
+                continue;
+            }
+            let Some(artifact) = def
+                .artifacts
+                .first()
+                .filter(|a| !a.path.as_os_str().is_empty())
+            else {
+                return Err(OchetosError::tr_args(
+                    "core.cmake.artifactNotFound",
+                    &[&target.name],
+                ));
+            };
+            let resolved = directory.join(&artifact.path);
+            if !artifact_is_contained(&resolved, directory)? {
+                return Err(OchetosError::tr_args(
+                    "core.cmake.artifactOutsideBuildDir",
+                    &[&target.name],
+                ));
+            }
+            if artifacts.insert(target.name.clone(), resolved).is_some() {
+                return Err(OchetosError::tr("core.cmake.duplicateTarget"));
             }
         }
         if artifacts.is_empty() {
@@ -693,15 +750,14 @@ impl CMakeBuild {
         })
     }
 
-    fn build_directory(
-        &self,
+    fn cache_key(
         project: &Path,
         options: &CMakeSettings,
         toolchain: Option<&Path>,
         runtime: &CubeBuildRuntime,
         cancel: &CancelToken,
         log: &ToolLog,
-    ) -> Result<PathBuf> {
+    ) -> Result<String> {
         let mut identity = vec![
             project.to_string_lossy().into_owned(),
             options.configure_preset.clone().unwrap_or_default(),
@@ -733,7 +789,7 @@ impl CMakeBuild {
         for name in Self::PRESET_FILENAMES {
             let file = project.join(name);
             if file.try_exists()? {
-                identity.push(sha256_file(&file, cancel)?);
+                identity.push(format!("{name}:{}", sha256_file(&file, cancel)?));
             }
         }
         if let Some(tc) = toolchain {
@@ -755,80 +811,77 @@ impl CMakeBuild {
 
         let mut hasher = Sha256::new();
         hasher.update(identity.join("\0").as_bytes());
-        let key = hex::encode(hasher.finalize());
-        Ok(self.cache.join(key))
+        Ok(hex::encode(hasher.finalize()))
     }
 
     fn validate_compilers(file: &Path, bundles: &[CubeBundle]) -> Result<()> {
-        let model: serde_json::Value = load_json(file)?;
-        let toolchains = model
-            .get("toolchains")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| OchetosError::Io("missing toolchains array".into()))?;
-        let paths: Vec<&str> = toolchains
+        #[derive(Deserialize)]
+        struct Toolchains {
+            toolchains: Vec<Toolchain>,
+        }
+        #[derive(Deserialize)]
+        struct Toolchain {
+            compiler: Compiler,
+        }
+        #[derive(Deserialize)]
+        struct Compiler {
+            path: Option<PathBuf>,
+        }
+
+        let model: Toolchains = load_json(file)?;
+        let root = bundles
             .iter()
-            .filter_map(|t| {
-                t.pointer("/compiler/path")
-                    .and_then(serde_json::Value::as_str)
-            })
-            .collect();
-        if paths.is_empty() {
+            .find(|b| b.name == "gnu-tools-for-stm32")
+            .and_then(|b| b.path.as_ref())
+            .ok_or_else(|| OchetosError::tr("core.cmake.compilerMissing"))?;
+        let root = dunce::canonicalize(root)?;
+        let mut paths = model
+            .toolchains
+            .into_iter()
+            .filter_map(|t| t.compiler.path)
+            .peekable();
+        if paths.peek().is_none() {
             return Err(OchetosError::tr("core.cmake.compilerMissing"));
         }
-        let all_inside = paths.iter().all(|compiler_path| {
-            let p = Path::new(compiler_path);
-            bundles.iter().any(|b| {
-                b.path
-                    .as_ref()
-                    .is_some_and(|root| path_is_contained(p, root))
-            })
-        });
-        if !all_inside {
-            return Err(OchetosError::tr("core.cmake.compilerOutsideCube"));
+        for path in paths {
+            if !path.is_absolute() || !is_strict_subpath(&dunce::canonicalize(&path)?, &root) {
+                return Err(OchetosError::tr("core.cmake.compilerOutsideCube"));
+            }
+            if !is_executable_file(&path) {
+                return Err(OchetosError::tr("core.cmake.compilerMissing"));
+            }
         }
         Ok(())
     }
 
     fn json_file(filename: &str, directory: &Path) -> Result<PathBuf> {
+        // File API references name files in the reply directory, never paths.
         let candidate = directory.join(filename);
-        if !is_lexically_contained(&candidate, directory) {
+        if Path::new(filename)
+            .file_name()
+            .is_none_or(|name| name != filename)
+            || !candidate.symlink_metadata()?.is_file()
+        {
             return Err(OchetosError::tr("core.cmake.fileAPIOutsideDir"));
         }
         Ok(candidate)
     }
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    let ca = dunce::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let cb = dunce::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
-    if cfg!(target_os = "windows") {
-        ca.to_string_lossy()
-            .eq_ignore_ascii_case(&cb.to_string_lossy())
-    } else {
-        ca == cb
-    }
-}
-
-fn is_lexically_contained(path: &Path, directory: &Path) -> bool {
-    if path.exists() {
-        return path_is_contained(path, directory);
-    }
-    is_strict_subpath(&normalize_lexical(path), &normalize_lexical(directory))
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c.as_os_str()),
+// An artifact usually does not exist until the first build. Resolve its
+// nearest existing ancestor, including symlinks, before accepting the path.
+fn artifact_is_contained(path: &Path, directory: &Path) -> Result<bool> {
+    for ancestor in path.ancestors() {
+        if ok_if_found(ancestor.symlink_metadata())?.is_some() {
+            let resolved = dunce::canonicalize(ancestor)?;
+            return Ok(is_strict_subpath(&resolved, directory)
+                || (ancestor != path && resolved == directory));
+        }
+        if ancestor.file_name().is_none() {
+            return Ok(false);
         }
     }
-    out
+    Ok(false)
 }
 
 fn canonical_json(val: &serde_json::Value) -> String {
@@ -871,14 +924,6 @@ fn load_optional_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Optio
         .map_err(|e| OchetosError::Io(format!("{}: {e}", path.display())))
 }
 
-fn index_generator(index: &IndexJson) -> Result<&str> {
-    index
-        .cmake
-        .pointer("/generator/name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| OchetosError::Io("missing cmake.generator.name".into()))
-}
-
 struct IndexedModel {
     name: String,
     model: IndexJson,
@@ -892,16 +937,42 @@ struct ReferenceJson {
 
 #[derive(Deserialize)]
 struct IndexJson {
-    cmake: serde_json::Value,
-    reply: HashMap<String, ReferenceJson>,
+    cmake: CMakeInfo,
+    reply: QueryReplies,
+}
+
+#[derive(Deserialize)]
+struct CMakeInfo {
+    generator: Generator,
+}
+
+#[derive(Deserialize)]
+struct Generator {
+    name: String,
+}
+
+// Other clients' replies can contain nested queries or errors, not file references.
+#[derive(Deserialize)]
+struct QueryReplies {
+    #[serde(rename = "cmakeFiles-v1")]
+    inputs: Option<ReferenceJson>,
+    #[serde(rename = "toolchains-v1")]
+    toolchains: Option<ReferenceJson>,
+    #[serde(rename = "codemodel-v2")]
+    codemodel: Option<ReferenceJson>,
 }
 
 #[derive(Deserialize)]
 struct ConfigureInputsJson {
-    version: serde_json::Value,
+    version: InputVersion,
     inputs: Vec<ConfigureInputJson>,
-    #[serde(rename = "globsDependent")]
-    globs_dependent: Option<Vec<serde_json::Value>>,
+    #[serde(default, rename = "globsDependent")]
+    globs_dependent: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct InputVersion {
+    minor: u32,
 }
 
 #[derive(Deserialize)]
@@ -912,7 +983,34 @@ struct ConfigureInputJson {
 }
 
 #[derive(Deserialize)]
+struct CodeModel {
+    configurations: Vec<CodeModelConfiguration>,
+}
+
+#[derive(Deserialize)]
+struct CodeModelConfiguration {
+    #[serde(default)]
+    targets: Vec<CodeModelTargetJson>,
+}
+
+#[derive(Deserialize)]
+struct TargetDefinition {
+    id: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    artifacts: Vec<Artifact>,
+}
+
+#[derive(Deserialize)]
+struct Artifact {
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
 struct CodeModelTargetJson {
+    id: String,
     name: String,
     #[serde(rename = "jsonFile")]
     json_file: String,

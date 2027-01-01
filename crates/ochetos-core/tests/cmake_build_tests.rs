@@ -90,7 +90,10 @@ fn configure_parses_presets_file_api_targets_and_builds_artifact() {
         .configure(&project, &settings, &cli, false, false, &cancel, &log)
         .unwrap();
     assert_eq!(selection.targets, vec!["app".to_string()]);
-    assert!(selection.directory.starts_with(&cache));
+    assert_eq!(
+        selection.directory.parent().unwrap(),
+        dunce::canonicalize(&cache).unwrap()
+    );
     assert!(selection.directory.join(".ochetos-project").exists());
     assert!(
         selection
@@ -152,6 +155,120 @@ fn configure_parses_presets_file_api_targets_and_builds_artifact() {
         .unwrap();
     assert_ne!(upgraded.directory, selection.directory);
     assert!(artifact.is_file());
+}
+
+#[test]
+fn cached_selection_honors_current_index_clients_and_target_identity() {
+    let tmp = TempDir::new("cached-index");
+    let cube = tmp.0.join("cube");
+    let project = tmp.0.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("CMakeLists.txt"), "project(app)").unwrap();
+    setup_default_bundles(&cube.join("bundles"));
+    let cli = support::mock_cube_cli(&cube, HashMap::new());
+    let builder = CMakeBuild::new(tmp.0.join("cache"));
+    let cancel = CancelToken::new();
+    let settings = CMakeSettings {
+        configure_preset: Some("Debug".into()),
+        ..Default::default()
+    };
+    let configure =
+        || builder.configure(&project, &settings, &cli, false, true, &cancel, &noop_log());
+    let selection = configure().unwrap();
+    let dir = &selection.directory;
+    let reply = dir.join(".cmake/api/v1/reply");
+    let index = reply.join("index-1.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    json["reply"]["client-editor"] = serde_json::json!({"query.json":{"responses":[]}});
+    fs::write(&index, json.to_string()).unwrap();
+    fs::write(reply.join("error-0.json"), "{}").unwrap();
+    assert_eq!(configure().unwrap().targets, ["app"]);
+    assert_eq!(fs::read_to_string(&index).unwrap(), json.to_string());
+
+    let model = reply.join("codemodel-v2-1.json");
+    let original = fs::read(&model).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let target = json["configurations"][0]["targets"][0].clone();
+    json["configurations"][0]["targets"][0]["id"] = "stale".into();
+    fs::write(&model, json.to_string()).unwrap();
+    assert_eq!(
+        configure().unwrap_err().to_string(),
+        ochetos_core::l10n::tr("core.cmake.missingCodeModel")
+    );
+    json["configurations"][0]["targets"] = serde_json::json!([target, target]);
+    fs::write(&model, json.to_string()).unwrap();
+    assert_eq!(
+        configure().unwrap_err().to_string(),
+        ochetos_core::l10n::tr("core.cmake.duplicateTarget")
+    );
+    json["configurations"] = serde_json::json!([{}, {}]);
+    fs::write(&model, json.to_string()).unwrap();
+    assert_eq!(
+        configure().unwrap_err().to_string(),
+        ochetos_core::l10n::tr("core.cmake.missingCodeModel")
+    );
+
+    // The newer failure must trigger a fresh configure instead of using the stale model.
+    fs::write(reply.join("error-2.json"), "{}").unwrap();
+    assert_eq!(configure().unwrap().targets, ["app"]);
+    assert_eq!(fs::read(&model).unwrap(), original);
+    let tools = reply.join("toolchains-v1-1.json");
+    let unrelated = cube.join("bundles").join("ninja");
+    fs::write(
+        &tools,
+        serde_json::json!({"toolchains":[{"compiler":{"path":unrelated}}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        configure().unwrap_err().to_string(),
+        ochetos_core::l10n::tr("core.cmake.compilerOutsideCube")
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let stamp = reply.join(".ochetos-inputs");
+        let original = tmp.0.join("other-stamp");
+        fs::rename(&stamp, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &stamp).unwrap();
+        assert_eq!(configure().unwrap().targets, ["app"]);
+        assert!(stamp.symlink_metadata().unwrap().is_file());
+        assert!(original.is_file());
+    }
+
+    fs::remove_file(dir.join(".ochetos-project")).unwrap();
+    fs::remove_file(dir.join("CMakeCache.txt")).unwrap();
+    assert_eq!(
+        configure().unwrap_err().to_string(),
+        ochetos_core::l10n::tr("core.cmake.invalidCacheDirectory")
+    );
+    assert_eq!(builder.clean_all_caches(&cancel).unwrap(), 0);
+    assert!(index.is_file());
+}
+
+#[test]
+fn conflicting_owners_abort_cleanup_before_any_project_is_removed() {
+    let tmp = TempDir::new("mixed-owners");
+    let project = tmp.0.join("project");
+    fs::create_dir(&project).unwrap();
+    let cache = tmp.0.join("cache");
+    let first = cache.join("1".repeat(64));
+    let second = cache.join("2".repeat(64));
+    for dir in [&first, &second] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(".ochetos-project"), project.to_str().unwrap()).unwrap();
+    }
+    fs::write(
+        second.join("CMakeCache.txt"),
+        format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", tmp.0.display()),
+    )
+    .unwrap();
+    let builder = CMakeBuild::new(&cache);
+    let cancel = CancelToken::new();
+    assert!(builder.clean_cache(&project, &cancel).is_err());
+    assert!(builder.clean_all_caches(&cancel).is_err());
+    for dir in [first, second] {
+        assert!(dir.join(".ochetos-project").is_file());
+    }
 }
 
 #[test]

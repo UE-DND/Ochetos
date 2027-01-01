@@ -137,12 +137,12 @@ fn write_file_api(build_dir: &Path, target: &str, registry: Option<&Path>) {
     .unwrap();
     fs::write(
         reply.join("codemodel-v2-1.json"),
-        format!(r#"{{"configurations":[{{"targets":[{{"name":"{target}","jsonFile":"target-{target}-1.json"}}]}}]}}"#),
+        format!(r#"{{"configurations":[{{"targets":[{{"id":"{target}::1","name":"{target}","jsonFile":"target-{target}-1.json"}}]}}]}}"#),
     )
     .unwrap();
     fs::write(
         reply.join(format!("target-{target}-1.json")),
-        format!(r#"{{"type":"EXECUTABLE","artifacts":[{{"path":"{target}"}}]}}"#),
+        format!(r#"{{"id":"{target}::1","name":"{target}","type":"EXECUTABLE","artifacts":[{{"path":"{target}"}}]}}"#),
     )
     .unwrap();
 }

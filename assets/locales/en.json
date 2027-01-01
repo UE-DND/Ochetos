@@ -113,6 +113,7 @@
   "core.cmake.artifactOutsideBuildDir": "The output file for target “{0}” is outside Ochetos’s build directory.",
   "core.cmake.compilerMissing": "CMake did not select a C compiler.",
   "core.cmake.compilerOutsideCube": "The project compiler is outside Ochetos’s managed toolchains. Check the preset and toolchain file.",
+  "core.cmake.duplicateTarget": "Multiple executable targets have the same name. Give each target a unique name in CMake.",
   "core.cmake.fileAPIOutsideDir": "The CMake File API reply references a file outside the build directory.",
   "core.cmake.invalidCacheDirectory": "Ochetos’s build cache directory is invalid.",
   "core.cmake.missingCodeModel": "Failed to read CMake codemodel v2. Reconfigure CMake or check your CMake version.",

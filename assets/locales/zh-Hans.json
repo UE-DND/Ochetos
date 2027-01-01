@@ -113,6 +113,7 @@
   "core.cmake.artifactOutsideBuildDir": "固件目标“{0}”的输出文件不在 Ochetos 构建目录内。",
   "core.cmake.compilerMissing": "CMake 没有选定 C 编译器。",
   "core.cmake.compilerOutsideCube": "项目编译器不在 Ochetos 托管的工具链中，请检查预设和工具链文件。",
+  "core.cmake.duplicateTarget": "多个可执行目标同名。请在 CMake 中为每个目标设置不同的名称。",
   "core.cmake.fileAPIOutsideDir": "CMake File API 响应引用了目录外的文件。",
   "core.cmake.invalidCacheDirectory": "Ochetos 的构建缓存目录无效。",
   "core.cmake.missingCodeModel": "无法读取 CMake codemodel v2，请重新配置 CMake 或检查 CMake 版本。",
