@@ -569,11 +569,18 @@ impl ProjectTerminalView {
         Ok(())
     }
 
-    fn write_bytes(&mut self, bytes: &[u8], cx: &mut Context<'_, Self>) {
+    fn write_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<'_, Self>) {
         let Some(pty) = self.pty.as_ref().filter(|pty| pty.exited.is_none()) else {
             return;
         };
-        if let Err(e) = pty.sender.send(Msg::Input(bytes.to_vec().into())) {
+        // Typing while browsing history should reveal the live prompt.
+        let mut term = pty.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+            cx.notify();
+        }
+        drop(term);
+        if let Err(e) = pty.sender.send(Msg::Input(bytes.into())) {
             self.error_message = Some(e.to_string());
             cx.notify();
         }
@@ -954,11 +961,11 @@ fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
 
 fn key_bytes(ev: &KeyDownEvent, mode: TermMode) -> Option<Vec<u8>> {
     let ks = &ev.keystroke;
-    if ks.modifiers.control && ks.key.len() == 1 {
-        let ch = ks.key.bytes().next()?;
-        if ch.is_ascii_lowercase() {
-            return Some(vec![ch - b'a' + 1]);
-        }
+    // GPUI resolves AltGr and layout-specific characters before shortcut dispatch.
+    if ev.prefer_character_input
+        && let Some(text) = &ks.key_char
+    {
+        return Some(text.as_bytes().to_vec());
     }
     if ks.modifiers.platform {
         return match ks.key.as_str() {
@@ -968,7 +975,18 @@ fn key_bytes(ev: &KeyDownEvent, mode: TermMode) -> Option<Vec<u8>> {
             _ => None,
         };
     }
-    if ks.modifiers.alt {
+    if ks.modifiers.control {
+        let control = match ks.key.as_bytes() {
+            b"space" | b"@" => Some(0),
+            [ch @ (b'a'..=b'z' | b'A'..=b'Z' | b'['..=b'_')] => Some(ch & 0x1f),
+            b"?" => Some(0x7f),
+            _ => None,
+        };
+        if let Some(code) = control {
+            return Some(vec![code]);
+        }
+    }
+    if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.shift {
         match ks.key.as_str() {
             "backspace" => return Some(b"\x1b\x7f".to_vec()),
             "left" => return Some(b"\x1bb".to_vec()),
@@ -976,19 +994,55 @@ fn key_bytes(ev: &KeyDownEvent, mode: TermMode) -> Option<Vec<u8>> {
             _ => {}
         }
     }
-    if mode.contains(TermMode::APP_CURSOR) {
-        let code = match ks.key.as_str() {
-            "up" => Some(b'A'),
-            "down" => Some(b'B'),
-            "right" => Some(b'C'),
-            "left" => Some(b'D'),
-            "home" => Some(b'H'),
-            "end" => Some(b'F'),
-            _ => None,
-        };
-        if let Some(code) = code {
-            return Some(vec![0x1b, b'O', code]);
+    // xterm uses CSI for modified keys even in application cursor mode.
+    let modifier = 1
+        + u8::from(ks.modifiers.shift)
+        + 2 * u8::from(ks.modifiers.alt)
+        + 4 * u8::from(ks.modifiers.control);
+    let final_byte = match ks.key.as_str() {
+        "up" => Some(b'A'),
+        "down" => Some(b'B'),
+        "right" => Some(b'C'),
+        "left" => Some(b'D'),
+        "home" => Some(b'H'),
+        "end" => Some(b'F'),
+        "f1" => Some(b'P'),
+        "f2" => Some(b'Q'),
+        "f3" => Some(b'R'),
+        "f4" => Some(b'S'),
+        _ => None,
+    };
+    if let Some(code) = final_byte {
+        if modifier != 1 {
+            return Some(vec![0x1b, b'[', b'1', b';', b'0' + modifier, code]);
         }
+        let ss3 = mode.contains(TermMode::APP_CURSOR) || code >= b'P';
+        return Some(vec![0x1b, if ss3 { b'O' } else { b'[' }, code]);
+    }
+    let number = match ks.key.as_str() {
+        "insert" => Some(2),
+        "delete" => Some(3),
+        "pageup" => Some(5),
+        "pagedown" => Some(6),
+        "f5" => Some(15),
+        "f6" => Some(17),
+        "f7" => Some(18),
+        "f8" => Some(19),
+        "f9" => Some(20),
+        "f10" => Some(21),
+        "f11" => Some(23),
+        "f12" => Some(24),
+        _ => None,
+    };
+    if let Some(number) = number {
+        return Some(
+            if modifier == 1 {
+                format!("\x1b[{number}~")
+            } else {
+                format!("\x1b[{number};{modifier}~")
+            }
+            .into_bytes(),
+        );
     }
     match ks.key.as_str() {
         "tab" if ks.modifiers.shift => Some(b"\x1b[Z".to_vec()),
@@ -996,15 +1050,6 @@ fn key_bytes(ev: &KeyDownEvent, mode: TermMode) -> Option<Vec<u8>> {
         "backspace" => Some(vec![0x7f]),
         "tab" => Some(b"\t".to_vec()),
         "escape" => Some(vec![0x1b]),
-        "up" => Some(b"\x1b[A".to_vec()),
-        "down" => Some(b"\x1b[B".to_vec()),
-        "right" => Some(b"\x1b[C".to_vec()),
-        "left" => Some(b"\x1b[D".to_vec()),
-        "home" => Some(b"\x1b[H".to_vec()),
-        "end" => Some(b"\x1b[F".to_vec()),
-        "pageup" => Some(b"\x1b[5~".to_vec()),
-        "pagedown" => Some(b"\x1b[6~".to_vec()),
-        "delete" => Some(b"\x1b[3~".to_vec()),
         _ => ks.key_char.as_ref().map(|s| s.as_bytes().to_vec()),
     }
 }
@@ -1156,22 +1201,23 @@ impl Render for ProjectTerminalView {
                     return;
                 };
                 let mode = *pty.term.lock().mode();
-                if (ev.keystroke.modifiers.platform
-                    || (cfg!(target_os = "windows")
-                        && ev.keystroke.modifiers.control
-                        && ev.keystroke.modifiers.shift))
+                if !ev.prefer_character_input
+                    && (ev.keystroke.modifiers.platform
+                        || (cfg!(target_os = "windows")
+                            && ev.keystroke.modifiers.control
+                            && ev.keystroke.modifiers.shift))
                     && ev.keystroke.key == "v"
                 {
                     if let Some(item) = cx.read_from_clipboard()
                         && let Some(text) = item.text()
                     {
-                        this_key.update(cx, |v, cx| v.write_bytes(&paste_bytes(&text, mode), cx));
+                        this_key.update(cx, |v, cx| v.write_bytes(paste_bytes(&text, mode), cx));
                         cx.stop_propagation();
                     }
                     return;
                 }
                 if let Some(bytes) = key_bytes(ev, mode) {
-                    this_key.update(cx, |v, cx| v.write_bytes(&bytes, cx));
+                    this_key.update(cx, |v, cx| v.write_bytes(bytes, cx));
                     cx.stop_propagation();
                 }
             })
@@ -1455,6 +1501,39 @@ mod tests {
             ),
             Some(vec![0x7f])
         );
+    }
+
+    #[test]
+    fn terminal_keeps_altgr_text_and_encodes_modified_navigation_and_function_keys() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let mut altgr = key_event("q", Modifiers { alt: true, ..ctrl });
+        altgr.keystroke.key_char = Some("@".into());
+        altgr.prefer_character_input = true;
+        let mode = TermMode::APP_CURSOR;
+        assert_eq!(key_bytes(&altgr, mode).unwrap(), b"@");
+        for (key, bytes) in [
+            ("space", &b"\0"[..]),
+            ("[", b"\x1b"),
+            ("\\", b"\x1c"),
+            ("left", b"\x1b[1;5D"),
+            ("delete", b"\x1b[3;5~"),
+            ("f4", b"\x1b[1;5S"),
+        ] {
+            assert_eq!(key_bytes(&key_event(key, ctrl), mode).unwrap(), bytes);
+        }
+        for (key, bytes) in [
+            ("f1", &b"\x1bOP"[..]),
+            ("f12", b"\x1b[24~"),
+            ("insert", b"\x1b[2~"),
+        ] {
+            assert_eq!(
+                key_bytes(&key_event(key, Modifiers::default()), TermMode::empty()).unwrap(),
+                bytes
+            );
+        }
     }
 
     #[test]
