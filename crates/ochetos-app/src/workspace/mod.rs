@@ -713,8 +713,14 @@ impl Workspace {
         {
             return self.report_error(l10n::tr("error.duplicateProject"), cx);
         }
-        if !self.store.relocate_project(id, canonical) {
+        if self
+            .project(id)
+            .is_none_or(|project| project.entry.path == canonical)
+        {
             return;
+        }
+        if let Err(err) = self.store.relocate_project(id, canonical) {
+            return self.report_error(l10n::tr_args("error.configSave", &[&err.to_string()]), cx);
         }
         self.terminal_sessions.close_project(id);
         let Some(entry) = self
@@ -813,16 +819,17 @@ impl Workspace {
         if self.busy() {
             return;
         }
+        if let Err(err) = self.store.remove_project(id) {
+            return self.report_error(l10n::tr_args("error.configSave", &[&err.to_string()]), cx);
+        }
         if let Some(proj) = self.project_mut(id) {
             proj.monitor.session.disconnect();
         }
         self.terminal_sessions.close_project(id);
         self.projects.retain(|p| p.entry.id != id);
-        self.store.remove_project(id);
         if self.active_page == Page::Project(id) {
             self.navigate(self.default_page(), cx);
         } else {
-            self.save_preferences();
             cx.notify();
         }
     }

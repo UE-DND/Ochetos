@@ -196,25 +196,39 @@ impl PreferencesStore {
         Ok(())
     }
 
-    pub fn relocate_project(&mut self, id: Uuid, new_path: PathBuf) -> bool {
-        let Some(entry) = self.data.projects.iter_mut().find(|p| p.id == id) else {
-            return false;
-        };
-        entry.name = new_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| entry.name.clone());
-        entry.path = new_path;
-        true
+    /// Persist the new location before closing any sessions at the old location.
+    pub fn relocate_project(&mut self, id: Uuid, new_path: PathBuf) -> Result<()> {
+        self.edit_projects(|data| {
+            let Some(entry) = data.projects.iter_mut().find(|p| p.id == id) else {
+                return;
+            };
+            if let Some(name) = new_path.file_name() {
+                entry.name = name.to_string_lossy().into_owned();
+            }
+            entry.path = new_path;
+        })
     }
 
-    pub fn remove_project(&mut self, id: Uuid) -> bool {
-        let before = self.data.projects.len();
-        self.data.projects.retain(|p| p.id != id);
-        self.data.recent_projects.retain(|entry| *entry != id);
-        self.data.project_preferences.remove(&id.to_string());
-        before != self.data.projects.len()
+    /// Forget the project, its configuration and navigation references together.
+    pub fn remove_project(&mut self, id: Uuid) -> Result<()> {
+        self.edit_projects(|data| {
+            data.projects.retain(|p| p.id != id);
+            data.recent_projects.retain(|entry| *entry != id);
+            data.project_preferences.remove(&id.to_string());
+            if data.last_page == Some(Page::Project(id)) {
+                data.last_page = None;
+            }
+        })
+    }
+
+    fn edit_projects(&mut self, edit: impl FnOnce(&mut SettingsData)) -> Result<()> {
+        let previous = self.data.clone();
+        edit(&mut self.data);
+        if let Err(err) = self.save() {
+            self.data = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -348,8 +362,9 @@ mod tests {
             id_bad.to_string(),
             serde_json::json!({"configuration": 12345}),
         );
-        assert!(store.relocate_project(id_good, dir.join("new-path")));
-        store.save().unwrap();
+        store
+            .relocate_project(id_good, dir.join("new-path"))
+            .unwrap();
 
         let reloaded = PreferencesStore::load_or_default(file).unwrap();
         assert_eq!(reloaded.data().terminal_minimum_contrast, 75.0);
