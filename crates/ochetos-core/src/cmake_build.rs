@@ -260,17 +260,30 @@ impl CMakeBuild {
                     "core.cmake.missingPresetAndToolchain",
                 ));
             };
-            if !ProjectConfiguration::is_relative(rel) {
-                return Err(OchetosError::tr("core.cmake.missingPresetAndToolchain"));
+            // Validate the destination, but preserve CMake's CMAKE_CURRENT_LIST_DIR
+            // when the selected toolchain is a project-local symlink.
+            let path = project.join(rel);
+            let file = ok_if_found(dunce::canonicalize(&path))?.ok_or_else(|| {
+                OchetosError::coded_args(
+                    ErrorCode::InvalidConfig,
+                    "core.cmake.toolchainNotFound",
+                    &[rel],
+                )
+            })?;
+            if !is_strict_subpath(&file, &project) || !file.metadata()?.is_file() {
+                return Err(OchetosError::coded(
+                    ErrorCode::InvalidConfig,
+                    "core.project.invalidToolchainPath",
+                ));
             }
-            Some(project.join(rel))
+            Some((path, file))
         };
 
         let runtime = cli.build_runtime(cancel)?;
         let key = Self::cache_key(
             &project,
             options,
-            toolchain.as_deref(),
+            toolchain.as_ref().map(|(_, resolved)| resolved.as_path()),
             &runtime,
             cancel,
             log,
@@ -366,7 +379,7 @@ impl CMakeBuild {
             ));
             args.push(format!("-DARM_GNU_GCC:FILEPATH={}", gcc.to_string_lossy()));
         }
-        if let Some(tc) = toolchain {
+        if let Some((tc, _)) = toolchain {
             args.extend([
                 "--toolchain".into(),
                 tc.to_string_lossy().into_owned(),
@@ -792,20 +805,9 @@ impl CMakeBuild {
             }
         }
         if let Some(tc) = toolchain {
-            match sha256_file(tc, cancel) {
-                Ok(digest) => identity.push(digest),
-                Err(OchetosError::Io(_)) if !tc.try_exists()? => {
-                    let display = options.toolchain_file.clone().unwrap_or_else(|| {
-                        tc.file_name()
-                            .map_or_default(|n| n.to_string_lossy().into_owned())
-                    });
-                    return Err(OchetosError::tr_args(
-                        "core.cmake.toolchainNotFound",
-                        &[&display],
-                    ));
-                }
-                Err(e) => return Err(e),
-            }
+            // Internal links can move between equal files with different relative includes.
+            identity.push(format!("resolved:{}", tc.display()));
+            identity.push(sha256_file(tc, cancel)?);
         }
 
         let mut hasher = Sha256::new();

@@ -74,6 +74,47 @@ fn invalid_visible_presets_cannot_become_project_defaults() {
 }
 
 #[test]
+fn toolchain_must_resolve_to_a_regular_file_inside_the_imported_project() {
+    let tmp = TempDir::new("toolchain-boundary");
+    let project = tmp.0.join("project");
+    fs::create_dir(&project).unwrap();
+    let cache = tmp.0.join("cache");
+    let builder = CMakeBuild::new(&cache);
+    let cli = support::mock_cube_cli(&tmp.0.join("cube"), HashMap::new());
+    let check = |file: &str, key: &str| {
+        let settings = CMakeSettings {
+            toolchain_file: Some(file.into()),
+            ..Default::default()
+        };
+        let error = builder
+            .configure(
+                &project,
+                &settings,
+                &cli,
+                false,
+                false,
+                &CancelToken::new(),
+                &noop_log(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), ochetos_core::error::ErrorCode::InvalidConfig);
+        assert_eq!(error.to_string(), ochetos_core::l10n::tr_args(key, &[file]));
+        assert!(!cache.exists());
+    };
+    check("gone.cmake", "core.cmake.toolchainNotFound");
+    fs::create_dir(project.join("dir.cmake")).unwrap();
+    check("dir.cmake", "core.project.invalidToolchainPath");
+    #[cfg(target_os = "macos")]
+    {
+        let outside = tmp.0.join("outside.cmake");
+        fs::write(&outside, "untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("link.cmake")).unwrap();
+        check("link.cmake", "core.project.invalidToolchainPath");
+        assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
+    }
+}
+
+#[test]
 fn configure_parses_presets_file_api_targets_and_builds_artifact() {
     let tmp = TempDir::new("cmake-flow");
     let cube_home = tmp.0.join("cube");
