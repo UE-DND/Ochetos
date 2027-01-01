@@ -348,6 +348,10 @@ pub fn project(
     mode: OutputMode,
     cancel: &CancelToken,
 ) -> CmdResult {
+    let configure_fresh = match &action {
+        ProjectAction::Configure { fresh, .. } => Some(*fresh),
+        _ => None,
+    };
     match action {
         ProjectAction::Presets { project } => {
             let dir = with_cmd("project.presets", resolve_project_dir(project.as_deref()))?;
@@ -365,51 +369,16 @@ pub fn project(
                 }),
             ))
         }
-        ProjectAction::Inspect { build } => {
-            let cmd = "project.inspect";
-            let dir = with_cmd(cmd, resolve_project_dir(build.project.as_deref()))?;
-            let cli = with_cmd(cmd, inst_cube(global))?;
+        ProjectAction::Inspect { build } | ProjectAction::Configure { build, .. } => {
+            let (cmd, fresh) = configure_fresh.map_or(("project.inspect", false), |fresh| {
+                ("project.configure", fresh)
+            });
             let cfg = with_cmd(
                 cmd,
                 build_project_config(&build, None, &TargetArgs::default()),
             )?;
-            let ctx = WorkflowContext {
-                project: Some(dir.clone()),
-                configuration: cfg,
-                cube: Some(cli.clone()),
-                confirmed_target: None,
-                target_connection: None,
-                configure_fresh: false,
-            };
-            let (result, snap) = run_workflow(
-                global,
-                &cli,
-                None,
-                WorkflowAction::Inspect,
-                &ctx,
-                mode,
-                global.quiet,
-                cancel,
-                true,
-            );
-            with_cmd(cmd, result)?;
-            if mode == OutputMode::Human {
-                println!("presets: {}", snap.presets.join(", "));
-                println!("targets: {}", snap.targets.join(", "));
-            }
-            let mut data = serde_json::Map::new();
-            data.insert("project".into(), json!(dir.display().to_string()));
-            insert_project_selection(&mut data, &snap, mode);
-            Ok((cmd, Value::Object(data)))
-        }
-        ProjectAction::Configure { build, fresh } => {
-            let cmd = "project.configure";
             let dir = with_cmd(cmd, resolve_project_dir(build.project.as_deref()))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
-            let cfg = with_cmd(
-                cmd,
-                build_project_config(&build, None, &TargetArgs::default()),
-            )?;
             let action = if fresh {
                 WorkflowAction::Reconfigure
             } else {
@@ -442,7 +411,10 @@ pub fn project(
                     .with_command(cmd)
                     .with_data(Value::Object(data)));
             }
-            if mode == OutputMode::Human && !global.quiet {
+            if mode == OutputMode::Human && configure_fresh.is_none() {
+                println!("presets: {}", snap.presets.join(", "));
+                println!("targets: {}", snap.targets.join(", "));
+            } else if mode == OutputMode::Human && !global.quiet {
                 println!(
                     "{}",
                     l10n::tr_args("cli.configured", &[&dir.display().to_string()])
@@ -460,12 +432,12 @@ pub fn project(
             fresh,
         } => {
             let cmd = "project.build";
-            let dir = with_cmd(cmd, resolve_project_dir(build.project.as_deref()))?;
-            let cli = with_cmd(cmd, inst_cube(global))?;
             let cfg = with_cmd(
                 cmd,
                 build_project_config(&build, target, &TargetArgs::default()),
             )?;
+            let dir = with_cmd(cmd, resolve_project_dir(build.project.as_deref()))?;
+            let cli = with_cmd(cmd, inst_cube(global))?;
             let (result, snap) = run_project_build(global, &dir, &cfg, &cli, fresh, mode, cancel);
             match result {
                 Ok(WorkflowOutcome::Built(path)) => {
@@ -527,9 +499,9 @@ pub fn project(
             let cmd = "project.run";
             let monitor_settings = with_cmd(cmd, monitor.settings())?;
             let requested = with_cmd(cmd, hw.requested_method())?;
+            let mut cfg = with_cmd(cmd, build_project_config(&build, target, &hw))?;
             let dir = with_cmd(cmd, resolve_project_dir(build.project.as_deref()))?;
             let cli = with_cmd(cmd, inst_cube(global))?;
-            let mut cfg = with_cmd(cmd, build_project_config(&build, target, &hw))?;
             with_cmd(cmd, ensure_tools(&cli, true, true, cancel))?;
 
             // Build first so missing `--target` or compile failures return diagnostics without

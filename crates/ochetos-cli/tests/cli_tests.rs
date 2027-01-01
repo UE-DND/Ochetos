@@ -757,3 +757,28 @@ fn invalid_tool_environment_reports_structured_errors_without_leaking_values() {
     assert_eq!(result.status.code(), Some(1));
     assert_eq!(parse_single_json(&result.stdout)["error"]["code"], "io");
 }
+
+#[test]
+fn invalid_project_options_take_precedence_over_missing_files_and_tools() {
+    let root = TempDir::new("invalid-options");
+    for subcommand in ["inspect", "configure", "build", "run"] {
+        let result = ochetos_bin()
+            .arg("--toolchain-dir")
+            .arg(root.path())
+            .args([
+                "--json",
+                "project",
+                subcommand,
+                "--toolchain-file",
+                "../toolchain.cmake",
+                "--project",
+            ])
+            .arg(root.path().join("missing"))
+            .output()
+            .unwrap();
+        let json = parse_single_json(&result.stdout);
+        assert_eq!(result.status.code(), Some(2), "{json}");
+        assert_eq!(json["error"]["code"], "invalid_config");
+        assert_eq!(json["command"], format!("project.{subcommand}"));
+    }
+}
