@@ -331,13 +331,13 @@ pub enum FlashAction {
 pub struct TargetArgs {
     #[arg(long, value_enum)]
     pub method: Option<FlashMethodArg>,
-    #[arg(long, value_name = "SN")]
+    #[arg(long, value_name = "SN", value_parser = parse_device_identifier)]
     pub probe_sn: Option<String>,
-    #[arg(long, value_name = "SN")]
+    #[arg(long, value_name = "SN", value_parser = parse_device_identifier)]
     pub dfu_sn: Option<String>,
-    #[arg(long, value_name = "PORT", conflicts_with = "usb_sn")]
+    #[arg(long, value_name = "PORT", value_parser = parse_device_identifier, conflicts_with = "usb_sn")]
     pub port: Option<String>,
-    #[arg(long, value_name = "SN")]
+    #[arg(long, value_name = "SN", value_parser = parse_device_identifier)]
     pub usb_sn: Option<String>,
     #[arg(long, value_enum)]
     pub swd_mode: Option<SwdModeArg>,
@@ -401,7 +401,7 @@ pub struct MonitorAfterFlashArgs {
     #[arg(
         id = "monitor_port",
         long = "monitor-port",
-        value_name = "PORT",
+        value_name = "PORT", value_parser = parse_device_identifier,
         requires = "monitor_stop"
     )]
     pub port: Option<String>,
@@ -421,10 +421,10 @@ pub struct ConfirmArgs {
     #[arg(long, value_name = "HEX_ID", value_parser = parse_chip_id)]
     pub expect_chip_id: Option<u16>,
     /// Expected internal Flash capacity in KiB.
-    #[arg(long, value_name = "KIB")]
+    #[arg(long, value_name = "KIB", value_parser = parse_capacity)]
     pub expect_flash_kib: Option<usize>,
     /// Expected ST-LINK probe serial number.
-    #[arg(long, value_name = "SN")]
+    #[arg(long, value_name = "SN", value_parser = parse_device_identifier)]
     pub expect_probe_sn: Option<String>,
     /// Explicitly confirm the identified target without interactive prompting.
     #[arg(short, long)]
@@ -486,7 +486,7 @@ pub enum SerialAction {
         #[arg(long)]
         reset: bool,
         /// ST-LINK probe serial number used with --reset.
-        #[arg(long, value_name = "SN", requires = "reset")]
+        #[arg(long, value_name = "SN", value_parser = parse_device_identifier, requires = "reset")]
         probe_sn: Option<String>,
         /// SWD connect mode used with --reset.
         #[arg(long, value_enum, requires = "reset")]
@@ -502,9 +502,9 @@ pub enum SerialAction {
 
 #[derive(Args, Debug, Clone)]
 pub struct SerialPortArgs {
-    #[arg(long, value_name = "PORT", conflicts_with = "usb_sn")]
+    #[arg(long, value_name = "PORT", value_parser = parse_device_identifier, conflicts_with = "usb_sn")]
     pub port: Option<String>,
-    #[arg(long, value_name = "SN")]
+    #[arg(long, value_name = "SN", value_parser = parse_device_identifier)]
     pub usb_sn: Option<String>,
 }
 
@@ -663,6 +663,21 @@ pub fn parse_chip_id(raw: &str) -> Result<u16, String> {
         .ok()
         .filter(|&id| id > 0)
         .ok_or_else(|| ochetos_core::l10n::tr_args("cli.invalidChipId", &[raw]))
+}
+
+fn parse_device_identifier(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() || id.chars().any(char::is_control) {
+        return Err(ochetos_core::l10n::tr("cli.invalidDeviceIdentifier"));
+    }
+    Ok(id.to_owned())
+}
+
+fn parse_capacity(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .ok()
+        .filter(|&kib| kib > 0 && kib.checked_mul(1024).is_some())
+        .ok_or_else(|| ochetos_core::l10n::tr("cli.invalidCapacity"))
 }
 
 /// Parses a positive duration string (`500ms`, `5s`, `2m`, or bare seconds).

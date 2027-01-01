@@ -113,6 +113,27 @@ fn invalid_args_emit_schema_v1_json_and_exit_2_across_languages() {
 }
 
 #[test]
+fn invalid_identifiers_and_impossible_capacities_fail_before_discovery() {
+    for args in [
+        &["flash", "identify", "--probe-sn", "   "][..],
+        &["serial", "monitor", "--duration", "1s", "--port", ""][..],
+        &["flash", "erase", "--expect-flash-kib", "0"][..],
+        &[
+            "flash",
+            "erase",
+            "--expect-flash-kib",
+            "18446744073709551615",
+        ][..],
+    ] {
+        let out = ochetos_bin().args(args).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let json = parse_single_json(&out.stdout);
+        assert_eq!(json["error"]["code"], "invalid_args");
+        assert_eq!(json["schemaVersion"], 1);
+    }
+}
+
+#[test]
 fn preparser_ignores_json_flag_when_consumed_as_value() {
     let out = ochetos_bin()
         .args(["project", "build", "--preset", "--json", "--unknown-flag"])
