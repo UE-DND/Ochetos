@@ -585,9 +585,9 @@ impl CubeCLI {
         }
 
         let mut additions = HashMap::new();
-        if let Ok(joined) = std::env::join_paths(&path_dirs) {
-            additions.insert("PATH".into(), joined.to_string_lossy().into_owned());
-        }
+        let joined =
+            std::env::join_paths(&path_dirs).map_err(|e| OchetosError::Io(e.to_string()))?;
+        additions.insert("PATH".into(), joined.to_string_lossy().into_owned());
 
         for bundle in bundles {
             let Some(ref root) = bundle.path else {
