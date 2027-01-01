@@ -62,6 +62,18 @@ fn import_checks_cmake_and_reads_visible_presets_without_writing_to_the_project(
 }
 
 #[test]
+fn invalid_visible_presets_cannot_become_project_defaults() {
+    let tmp = TempDir::new("invalid-preset");
+    fs::write(tmp.0.join("CMakeLists.txt"), "project(test)").unwrap();
+    for name in ["", "   ", "a\tb", "Debug\nRelease"] {
+        let data = serde_json::json!({"configurePresets":[{"name":name}]});
+        fs::write(tmp.0.join("CMakePresets.json"), data.to_string()).unwrap();
+        let err = CMakeBuild::project_presets(&tmp.0).unwrap_err();
+        assert_eq!(err.code(), ochetos_core::error::ErrorCode::InvalidConfig);
+    }
+}
+
+#[test]
 fn configure_parses_presets_file_api_targets_and_builds_artifact() {
     let tmp = TempDir::new("cmake-flow");
     let cube_home = tmp.0.join("cube");

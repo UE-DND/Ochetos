@@ -95,13 +95,10 @@ impl CMakeBuild {
             let Some(parsed): Option<Presets> = load_optional_json(&project.join(file))? else {
                 continue;
             };
-            names.extend(
-                parsed
-                    .configure
-                    .into_iter()
-                    .filter(|p| !p.hidden)
-                    .map(|p| p.name),
-            );
+            for preset in parsed.configure.into_iter().filter(|p| !p.hidden) {
+                CMakeSettings::validate_preset_name(&preset.name)?;
+                names.push(preset.name);
+            }
         }
         Ok(Self::sorted_presets(&names))
     }
@@ -232,7 +229,9 @@ impl CMakeBuild {
             if let Some(rest) = trimmed.strip_prefix('"')
                 && let Some(end) = rest.find('"')
             {
-                out.push(rest[..end].to_string());
+                let name = &rest[..end];
+                CMakeSettings::validate_preset_name(name)?;
+                out.push(name.to_owned());
             }
         }
         Ok(out)
@@ -710,7 +709,7 @@ impl CMakeBuild {
             if def.name != target.name || def.id != target.id {
                 return Err(OchetosError::tr("core.cmake.missingCodeModel"));
             }
-            if def.kind != "EXECUTABLE" {
+            if def.kind != "EXECUTABLE" || !CMakeSettings::is_valid_target_name(&target.name) {
                 continue;
             }
             let Some(artifact) = def

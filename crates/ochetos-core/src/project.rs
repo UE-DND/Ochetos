@@ -152,6 +152,24 @@ pub struct CMakeSettings {
 }
 
 impl CMakeSettings {
+    pub(crate) fn validate_preset_name(preset: &str) -> Result<()> {
+        if preset.trim().is_empty() || preset.chars().any(char::is_control) {
+            return Err(OchetosError::coded(
+                ErrorCode::InvalidConfig,
+                "core.project.invalidPresetName",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_valid_target_name(target: &str) -> bool {
+        !target.is_empty()
+            && !target.starts_with('-')
+            && target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+    }
+
     /// Rejects a selected preset that is absent from `CMake`'s current configure preset list.
     pub fn validate_configure_preset(&self, presets: &[String]) -> Result<()> {
         if let Some(ref preset) = self.configure_preset
@@ -178,6 +196,7 @@ pub struct ProjectConfiguration {
 }
 
 impl ProjectConfiguration {
+    /// Validates build, programming and serial options before use or persistence.
     pub fn validate(&self) -> Result<()> {
         if let Some(ref file) = self.cmake.toolchain_file
             && (!Self::is_relative(file) || self.cmake.configure_preset.is_some())
@@ -187,26 +206,16 @@ impl ProjectConfiguration {
                 "core.project.invalidToolchainPath",
             ));
         }
-        if let Some(ref preset) = self.cmake.configure_preset
-            && (preset.is_empty() || preset.contains(['\n', '\r', '\0']))
+        if let Some(preset) = &self.cmake.configure_preset {
+            CMakeSettings::validate_preset_name(preset)?;
+        }
+        if let Some(target) = &self.cmake.target
+            && !CMakeSettings::is_valid_target_name(target)
         {
             return Err(OchetosError::coded(
                 ErrorCode::InvalidConfig,
-                "core.project.invalidPresetName",
+                "core.project.invalidTargetName",
             ));
-        }
-        if let Some(ref target) = self.cmake.target {
-            let valid = !target.is_empty()
-                && !target.starts_with('-')
-                && target
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'));
-            if !valid {
-                return Err(OchetosError::coded(
-                    ErrorCode::InvalidConfig,
-                    "core.project.invalidTargetName",
-                ));
-            }
         }
         self.flash_options.validate()?;
         self.serial.validate()?;
