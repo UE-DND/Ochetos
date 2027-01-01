@@ -10,7 +10,7 @@ use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::Line;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::{Cell, Flags as CellFlags};
+use alacritty_terminal::term::cell::{Cell, Flags as CellFlags, LineLength as _};
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::tty::{self, Options as PtyOptions, Shell as PtyShell};
 use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedColor};
@@ -634,42 +634,44 @@ fn append_cell(text: &mut String, cell: &Cell) {
     }
 }
 
+// Skip terminal padding in both the exported transcript and regex searches.
+// Wrapped rows retain their full width. Only ASCII spaces are grid padding.
+fn append_row(out: &mut String, row: &alacritty_terminal::grid::Row<Cell>) {
+    let start = out.len();
+    for cell in &row[..row.line_length()] {
+        append_cell(out, cell);
+    }
+    if !row[alacritty_terminal::index::Column(row.len() - 1)]
+        .flags
+        .contains(CellFlags::WRAPLINE)
+    {
+        out.truncate(start + out[start..].trim_end_matches(' ').len());
+    }
+}
+
 fn grid_transcript(term: &Term<impl EventListener>) -> String {
     let grid = term.grid();
     let mut out = String::new();
     for idx in -(grid.history_size() as i32)..(grid.screen_lines() as i32) {
         let row = &grid[Line(idx)];
-        let start = out.len();
-        for c in 0..grid.columns() {
-            append_cell(&mut out, &row[alacritty_terminal::index::Column(c)]);
-        }
+        append_row(&mut out, row);
         if !row[grid.last_column()].flags.contains(CellFlags::WRAPLINE) {
-            out.truncate(start + out[start..].trim_end().len());
-            if !out.is_empty() {
-                out.push('\n');
-            }
+            out.push('\n');
         }
     }
-    out.truncate(out.trim_end().len());
+    out.truncate(out.trim_end_matches('\n').len());
     out
 }
 
 fn extract_grid_rows(term: &Term<impl EventListener>) -> Vec<String> {
     let grid = term.grid();
-    let history_size = grid.history_size();
-    let screen_lines = grid.screen_lines();
-    let cols = grid.columns();
-    let mut rows = Vec::with_capacity(history_size + screen_lines);
-    for idx in -(history_size as i32)..(screen_lines as i32) {
-        let row = &grid[Line(idx)];
-        let mut line = String::with_capacity(cols);
-        for c in 0..cols {
-            let cell = &row[alacritty_terminal::index::Column(c)];
-            append_cell(&mut line, cell);
-        }
-        rows.push(line);
-    }
-    rows
+    (-(grid.history_size() as i32)..(grid.screen_lines() as i32))
+        .map(|idx| {
+            let mut line = String::new();
+            append_row(&mut line, &grid[Line(idx)]);
+            line
+        })
+        .collect()
 }
 
 fn default_shell_command(env: &HashMap<String, String>, managed: bool) -> (String, Vec<String>) {
@@ -1351,6 +1353,37 @@ mod tests {
         let rows = extract_grid_rows(&term);
         assert_eq!(rows[2].trim_end(), "e\u{301} !");
         assert!(!rows.concat().contains('X'));
+    }
+
+    #[test]
+    fn terminal_search_and_copy_preserve_indent_and_exclude_grid_padding() {
+        let mut term = Term::new(
+            Config::default(),
+            &TermDims { cols: 18, rows: 5 },
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        parser.advance(&mut term, "\r\n  ready\r\n结束\u{3000}".as_bytes());
+        assert_eq!(grid_transcript(&term), "\n  ready\n结束\u{3000}");
+        let rows = extract_grid_rows(&term);
+        assert_eq!(rows, ["", "  ready", "结束\u{3000}", "", ""]);
+        let results = TextSearchResults::new(
+            &rows,
+            "ready$",
+            SearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            results.matches,
+            [TextSearchMatch {
+                row: 1,
+                range: 2..7
+            }]
+        );
     }
 
     #[test]
