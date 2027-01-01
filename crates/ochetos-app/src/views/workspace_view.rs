@@ -163,6 +163,7 @@ impl WorkspaceView {
                     let weak = weak_hw.clone();
                     dialog
                         .title(headline.clone())
+                        .overlay_closable(false)
                         .width(px(460.))
                         .on_ok(move |_, _, cx| confirm_pending_hardware(&ws_ok, false, cx))
                         .on_close(move |_, _, cx| {
@@ -219,8 +220,10 @@ impl WorkspaceView {
                 let note = match kind {
                     CalloutKind::Neutral => Notification::info(msg),
                     CalloutKind::Success => Notification::success(msg),
-                    CalloutKind::Warning => Notification::warning(msg),
-                    CalloutKind::Danger => Notification::error(msg),
+                    CalloutKind::Warning => {
+                        Notification::warning(msg).timeout(Some(std::time::Duration::from_secs(10)))
+                    }
+                    CalloutKind::Danger => Notification::error(msg).timeout(None),
                 }
                 .id::<WorkspaceNotice>();
                 window.push_notification(note, cx);
