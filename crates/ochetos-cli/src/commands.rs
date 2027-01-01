@@ -30,6 +30,7 @@ use ochetos_core::stm32_workflow::{
 use ochetos_workbench::{AnsiStreamParser, BuildDiagnosticLocation};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -627,7 +628,8 @@ pub fn project(
                 logs.stderr(),
             );
             logs.flush();
-            let flash_snap = state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let flash_snap =
+                std::mem::take(&mut *state.lock().unwrap_or_else(PoisonError::into_inner));
             with_cmd(cmd, flash_result).map_err(|failure| {
                 let failure = if failure.partial_data.is_some() {
                     failure
@@ -813,7 +815,7 @@ pub fn flash(
             );
             logs.flush();
             with_cmd(cmd, flash_res).map_err(|f| attach_log_tail(f, mode, global.quiet, &logs))?;
-            let snap = state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let snap = std::mem::take(&mut *state.lock().unwrap_or_else(PoisonError::into_inner));
             if mode == OutputMode::Human && !global.quiet {
                 println!(
                     "Flashed {} to {}",
@@ -1294,7 +1296,7 @@ fn run_workflow(
     };
     let result = workflow.execute(action, ctx, &interaction, cancel, logs.stderr());
     logs.flush();
-    let mut snap = state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut snap = std::mem::take(&mut *state.lock().unwrap_or_else(PoisonError::into_inner));
     if result.is_err()
         && snap.diagnostics.is_empty()
         && (mode == OutputMode::Json || (mode == OutputMode::Jsonl && quiet))
@@ -1450,8 +1452,11 @@ fn insert_diagnostics(
     if mode != OutputMode::Jsonl && !snap.diagnostics.is_empty() {
         data.insert("diagnostics".into(), json!(snap.diagnostics));
     }
-    if snap.omitted_diagnostics > 0 {
-        data.insert("omittedDiagnostics".into(), json!(snap.omitted_diagnostics));
+    if !snap.omitted_diagnostics.is_empty() {
+        data.insert(
+            "omittedDiagnostics".into(),
+            json!(snap.omitted_diagnostics.len()),
+        );
     }
     if !snap.log_tail.is_empty() {
         data.insert("logTail".into(), json!(snap.log_tail));
@@ -1562,7 +1567,7 @@ fn attach_log_tail(
     failure.with_data(Value::Object(obj))
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct WorkflowCapture {
     presets: Vec<String>,
     selected_preset: Option<String>,
@@ -1573,8 +1578,7 @@ struct WorkflowCapture {
     firmware_usage: Option<FirmwareUsage>,
     application_started: bool,
     diagnostics: Vec<DiagnosticJson>,
-    seen_diagnostics: HashSet<(String, usize, Option<usize>, String)>,
-    omitted_diagnostics: usize,
+    omitted_diagnostics: HashSet<u64>,
     log_tail: String,
 }
 
@@ -1863,32 +1867,28 @@ fn emit_diagnostic_line(mode: OutputMode, plain: &str, state: &Arc<Mutex<Workflo
     {
         return;
     }
+    let mut snap = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if snap.diagnostics.iter().any(|d| {
+        d.line == loc.line && d.column == loc.column && d.path == loc.path && d.message == message
+    }) {
+        return;
+    }
+    if snap.diagnostics.len() >= MAX_DIAGNOSTICS {
+        // Only the unique overflow count is reported. Avoid retaining entire
+        // omitted paths and messages (up to 64 KiB each) throughout a build.
+        let omitted = &mut snap.omitted_diagnostics;
+        omitted.insert(omitted.hasher().hash_one((&loc, message)));
+        return;
+    }
     let diag = DiagnosticJson {
         path: loc.path,
         line: loc.line,
         column: loc.column,
         message: message.to_owned(),
     };
-    let key = (
-        diag.path.clone(),
-        diag.line,
-        diag.column,
-        diag.message.clone(),
-    );
-    let mut snap = state.lock().unwrap_or_else(PoisonError::into_inner);
-    if !snap.seen_diagnostics.insert(key) {
-        return;
+    if mode == OutputMode::Jsonl {
+        emit_event(mode, "diagnostic", json!(&diag));
     }
-    if snap.diagnostics.len() >= MAX_DIAGNOSTICS {
-        snap.omitted_diagnostics += 1;
-        return;
-    }
-    let mut payload = serde_json::Map::new();
-    payload.insert("path".into(), json!(diag.path));
-    payload.insert("line".into(), json!(diag.line));
-    insert_opt(&mut payload, "column", diag.column.map(|c| json!(c)));
-    payload.insert("message".into(), json!(diag.message));
-    emit_event(mode, "diagnostic", Value::Object(payload));
     snap.diagnostics.push(diag);
 }
 
@@ -1940,9 +1940,13 @@ mod tests {
                 &state,
             );
         }
+        emit_diagnostic_line(OutputMode::Json, "src/f30.c:30:1: warning: w30", &state);
+        emit_diagnostic_line(OutputMode::Json, "src/app.c:20:3: error: boom", &state);
         let snap = state.lock().unwrap();
+        let mut data = serde_json::Map::new();
+        insert_diagnostics(&mut data, &snap, OutputMode::Jsonl);
+        assert_eq!(Value::Object(data), json!({"omittedDiagnostics":6}));
         assert_eq!(snap.diagnostics.len(), MAX_DIAGNOSTICS);
-        assert_eq!(snap.omitted_diagnostics, 6);
         assert_eq!(snap.diagnostics[0].path, "src/app.c");
         assert_eq!(snap.diagnostics[0].line, 20);
         assert_eq!(snap.diagnostics[0].column, Some(3));
