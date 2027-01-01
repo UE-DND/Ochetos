@@ -113,9 +113,6 @@ impl HardwareAutoSelection {
         let device_paths: HashSet<String> = devices.iter().map(|d| d.id.clone()).collect();
         let usb_devices: Vec<&SerialDevice> = devices.iter().filter(|d| d.is_usb).collect();
         let usb_registry_ids: HashSet<u64> = usb_devices.iter().map(|d| d.registry_id).collect();
-        let probe_ids: HashSet<u64> = probes.iter().map(|p| p.id).collect();
-        let dfu_ids: HashSet<u64> = dfu_devices.iter().map(|d| d.id).collect();
-
         if scope.contains(SelectionScope::MONITOR) {
             let added_usb = Self::added_by(
                 usb_devices.iter().copied(),
@@ -147,6 +144,8 @@ impl HardwareAutoSelection {
         }
 
         if scope.contains(SelectionScope::FLASH) {
+            let probe_ids = probes.iter().map(|p| p.id).collect();
+            let dfu_ids = dfu_devices.iter().map(|d| d.id).collect();
             let prev = self.flash_baseline.as_ref();
             let added_usb = Self::added_by(
                 usb_devices.iter().copied(),
@@ -169,6 +168,7 @@ impl HardwareAutoSelection {
                 next.selected_probe_id,
                 probes,
                 &probe_ids,
+                prev.is_some(),
                 &added_probes,
                 |p| p.id,
                 STLinkProbe::can_identify,
@@ -178,6 +178,7 @@ impl HardwareAutoSelection {
                 next.selected_dfu_id,
                 dfu_devices,
                 &dfu_ids,
+                prev.is_some(),
                 &added_dfu,
                 |d| d.id,
                 DFUDevice::can_identify,
@@ -277,12 +278,15 @@ impl HardwareAutoSelection {
         current: Option<u64>,
         devices: &[D],
         present_ids: &HashSet<u64>,
+        scanned_before: bool,
         added: &[&D],
         id_of: impl Fn(&D) -> u64,
         can_identify: impl Fn(&D, &[D]) -> bool,
     ) -> Option<u64> {
+        // An unplug must never silently redirect the next write to a bystander.
+        // Keep the missing ID across rescans until a new attachment or manual choice.
         if let Some(cur) = current
-            && present_ids.contains(&cur)
+            && (present_ids.contains(&cur) || (scanned_before && added.is_empty()))
         {
             return Some(cur);
         }
@@ -307,6 +311,9 @@ impl HardwareAutoSelection {
         let Some(pref) = self.flash_method_preference else {
             return best.unwrap_or(current);
         };
+        if pref.is_manual && available.contains(&pref.method) {
+            return pref.method;
+        }
         if pref.method != FlashMethod::Swd && changes.added_probes {
             self.flash_method_preference = None;
             return FlashMethod::Swd;
@@ -355,6 +362,67 @@ mod tests {
             label: "ST-LINK".into(),
             serial_number: sn.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn unplugging_a_selected_target_does_not_arm_a_bystander_on_rescan() {
+        let mut tracker = HardwareAutoSelection::new();
+        let mut state = HardwareSelectionState {
+            flash_method: FlashMethod::Swd,
+            monitor_port: None,
+            flash_port: None,
+            selected_probe_id: Some(1),
+            selected_dfu_id: Some(3),
+        };
+        let probes = [probe(1, Some("A")), probe(2, Some("B"))];
+        let dfu = [3, 4].map(|id| DFUDevice {
+            id,
+            label: "DFU".into(),
+            serial_number: Some(id.to_string()),
+        });
+        for start in [0, 1, 1] {
+            state = tracker.resolve(
+                &state,
+                &[],
+                &probes[start..],
+                &dfu[start..],
+                SelectionScope::FLASH,
+                false,
+            );
+            assert_eq!(
+                (state.selected_probe_id, state.selected_dfu_id),
+                (Some(1), Some(3))
+            );
+        }
+        state = tracker.resolve(
+            &state,
+            &[],
+            &[probe(2, Some("B")), probe(5, Some("C"))],
+            &[],
+            SelectionScope::FLASH,
+            false,
+        );
+        assert_eq!(state.selected_probe_id, Some(5));
+    }
+
+    #[test]
+    fn manual_uart_choice_survives_probe_arrival_until_the_port_is_removed() {
+        let mut tracker = HardwareAutoSelection::new();
+        let mut state = HardwareSelectionState {
+            flash_method: FlashMethod::Uart,
+            monitor_port: None,
+            flash_port: Some("COM3".into()),
+            selected_probe_id: None,
+            selected_dfu_id: None,
+        };
+        let uart = [usb_serial("COM3", 10)];
+        let probes = [probe(8, Some("A"))];
+        state = tracker.resolve(&state, &uart, &[], &[], SelectionScope::FLASH, false);
+        tracker.record_manual_flash_method(FlashMethod::Uart);
+        state = tracker.resolve(&state, &uart, &probes, &[], SelectionScope::FLASH, false);
+        assert_eq!(state.flash_method, FlashMethod::Uart);
+        state = tracker.resolve(&state, &[], &probes, &[], SelectionScope::FLASH, false);
+        assert_eq!(state.flash_method, FlashMethod::Swd);
     }
 
     #[test]
