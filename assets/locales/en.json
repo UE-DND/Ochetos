@@ -128,6 +128,7 @@
   "core.cmake.toolchainNotFound": "CMake toolchain file “{0}” not found.",
   "core.cmake.unavailablePreset": "CMake preset “{0}” is unavailable. Select a preset again.",
   "core.cmake.unsupportedGenerator": "This preset uses {0}. Select a Unix Makefiles or Ninja preset.",
+  "core.command.environmentEncoding": "A tool path or environment variable contains invalid Unicode. Check your tool paths and environment settings.",
   "core.command.failedNoDetail": "{0} failed (exit code {1}).",
   "core.command.failedWithDetail": "{0} failed (exit code {1})\n{2}",
   "core.command.pipe": "Could not read the tool output.",

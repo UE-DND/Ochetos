@@ -8,6 +8,35 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+/// Captures the environment for tools and terminal sessions that require Unicode.
+/// Never include variable contents in the error because they may contain secrets.
+pub fn inherited_environment() -> Result<HashMap<String, String>> {
+    let unicode = |s: std::ffi::OsString| {
+        s.into_string().map_err(|_| {
+            OchetosError::coded(
+                crate::error::ErrorCode::InvalidConfig,
+                "core.command.environmentEncoding",
+            )
+        })
+    };
+    std::env::vars_os()
+        .map(|(key, value)| {
+            let key = unicode(key)?;
+            // A mixed-case Path must not compete with the managed PATH on Windows.
+            #[cfg(target_os = "windows")]
+            let key = if key.eq_ignore_ascii_case("PATH")
+                || key.to_ascii_uppercase().starts_with("CUBE_")
+                || key.eq_ignore_ascii_case("LC_ALL")
+            {
+                key.to_ascii_uppercase()
+            } else {
+                key
+            };
+            Ok((key, unicode(value)?))
+        })
+        .collect()
+}
+
 /// Streaming log sink invoked line-by-line (or every 16 KiB) as a subprocess produces output.
 pub type ToolLog = Arc<dyn Fn(&str) + Send + Sync>;
 

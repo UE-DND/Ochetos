@@ -427,10 +427,12 @@ set_target_properties(app PROPERTIES SUFFIX ".elf")
         {"name":"inherited-make","inherits":"make"}
     ]}"#;
     fs::write(project.join("CMakePresets.json"), presets).unwrap();
-    let cli =
-        CubeCLI::new(std::env::var_os("OCHETOS_CUBE").unwrap().into(), None).setting_environment(
-            HashMap::from([("CMAKE_GENERATOR".into(), "Unix Makefiles".into())]),
-        );
+    let cli = CubeCLI::new(std::env::var_os("OCHETOS_CUBE").unwrap().into(), None)
+        .unwrap()
+        .setting_environment(HashMap::from([(
+            "CMAKE_GENERATOR".into(),
+            "Unix Makefiles".into(),
+        )]));
     let builder = CMakeBuild::new(tmp.0.join("cache"));
     let cancel = CancelToken::new();
     let log = noop_log();

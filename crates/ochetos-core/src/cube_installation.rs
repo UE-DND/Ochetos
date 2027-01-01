@@ -95,7 +95,7 @@ impl CubeInstallation {
         if digest != self.expected_digest || !is_executable_file(&exe) {
             return Ok(None);
         }
-        Ok(Some(CubeCLI::new(exe, Some(self.directory.clone()))))
+        CubeCLI::new(exe, Some(self.directory.clone())).map(Some)
     }
 
     /// Returns the verified `CubeCLI`, installing it first if missing.
@@ -202,7 +202,7 @@ impl CubeInstallation {
             return Err(invalid_install());
         }
 
-        let probe_cli = CubeCLI::new(binary.clone(), Some(self.directory.clone()));
+        let probe_cli = CubeCLI::new(binary.clone(), Some(self.directory.clone()))?;
         let check = self.runner.run(
             &binary,
             &["--version"],

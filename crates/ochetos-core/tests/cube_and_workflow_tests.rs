@@ -261,7 +261,7 @@ fn cube_bundle_uninstall_enforces_snapshot_and_preserves_other_bundles() {
 
 #[test]
 fn enumeration_failure_stops_before_programmer_is_invoked() {
-    let cli = CubeCLI::new(PathBuf::from("unused"), None);
+    let cli = CubeCLI::new(PathBuf::from("unused"), None).unwrap();
     let programmer = CubeProgrammer::with_hooks(
         cli,
         Box::new(|_| Err(ochetos_core::error::OchetosError::msg("enumeration failed"))),

@@ -25,18 +25,21 @@ pub struct CubeCLI {
 }
 
 impl CubeCLI {
-    #[must_use]
-    pub fn new(executable: PathBuf, directory: Option<PathBuf>) -> Self {
-        let base: HashMap<String, String> = std::env::vars().collect();
+    /// Prepares the managed tool with the current process environment.
+    pub fn new(executable: PathBuf, directory: Option<PathBuf>) -> Result<Self> {
+        let base = crate::command_runner::inherited_environment()?;
         Self::with_env(executable, directory, base, CommandRunner::new())
     }
 
+    /// Resolves tool paths before a subprocess can switch working directories.
     pub fn with_env(
         executable: PathBuf,
         directory: Option<PathBuf>,
         mut environment: HashMap<String, String>,
         runner: CommandRunner,
-    ) -> Self {
+    ) -> Result<Self> {
+        let executable = std::path::absolute(executable)?;
+        let directory = directory.map(std::path::absolute).transpose()?;
         let mut extra_paths: Vec<PathBuf> = executable
             .parent()
             .into_iter()
@@ -62,12 +65,21 @@ impl CubeCLI {
         if let Some(existing) = environment.get("PATH") {
             extra_paths.extend(std::env::split_paths(existing));
         }
-        if let Ok(joined) = std::env::join_paths(&extra_paths) {
-            environment.insert("PATH".into(), joined.to_string_lossy().into_owned());
-        }
+        let joined =
+            std::env::join_paths(&extra_paths).map_err(|err| OchetosError::Io(err.to_string()))?;
+        let path = joined.into_string().map_err(|_| {
+            OchetosError::coded(ErrorCode::InvalidConfig, "core.command.environmentEncoding")
+        })?;
+        environment.insert("PATH".into(), path);
         environment.insert("LC_ALL".into(), "en_US.UTF-8".into());
 
         if let Some(ref dir) = directory {
+            if dir.to_str().is_none() {
+                return Err(OchetosError::coded(
+                    ErrorCode::InvalidConfig,
+                    "core.command.environmentEncoding",
+                ));
+            }
             for (key, sub) in [
                 ("CUBE_BUNDLE_PATH", "bundles"),
                 ("CUBE_CACHE_PATH", "cache"),
@@ -78,12 +90,12 @@ impl CubeCLI {
             environment.remove("CUBE_BUNDLE_PATH_EXTRA");
         }
 
-        Self {
+        Ok(Self {
             executable,
             directory,
             process_environment: environment,
             runner,
-        }
+        })
     }
 
     #[must_use]

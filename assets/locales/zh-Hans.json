@@ -128,6 +128,7 @@
   "core.cmake.toolchainNotFound": "找不到 CMake 工具链文件“{0}”。",
   "core.cmake.unavailablePreset": "CMake 预设“{0}”不可用。请重新选择配置预设。",
   "core.cmake.unsupportedGenerator": "此预设使用 {0}，请选择 Unix Makefiles 或 Ninja 预设。",
+  "core.command.environmentEncoding": "工具路径或环境变量中含有无效的 Unicode 字符。请检查路径和环境设置。",
   "core.command.failedNoDetail": "{0} 失败（退出码 {1}）。",
   "core.command.failedWithDetail": "{0} 失败（退出码 {1}）\n{2}",
   "core.command.pipe": "无法读取工具输出。",

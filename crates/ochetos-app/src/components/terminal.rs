@@ -437,7 +437,7 @@ impl ProjectTerminalView {
         let cancel = handle.cancel.clone();
         let managed = cube.is_some();
         let prepare = cx.background_executor().spawn(async move {
-            let mut env: HashMap<String, String> = std::env::vars().collect();
+            let mut env = ochetos_core::command_runner::inherited_environment()?;
             env.entry("TERM".into())
                 .or_insert_with(|| "xterm-256color".into());
             env.entry("COLORTERM".into())
@@ -448,8 +448,6 @@ impl ProjectTerminalView {
                     &cancel,
                     &ochetos_core::command_runner::noop_log(),
                 )?;
-                #[cfg(target_os = "windows")]
-                env.retain(|key, _| !key.eq_ignore_ascii_case("PATH"));
                 env.extend(additions);
             }
             cancel.check()?;

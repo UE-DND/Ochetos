@@ -707,3 +707,53 @@ fn a_closed_output_pipe_cannot_report_success_or_mask_an_argument_error() {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cube_resolves_relative_installation_before_changing_directory() {
+    let root = TempDir::new("relative-cube");
+    write_mock_cube(
+        &root.path().join("tools"),
+        "#!/bin/sh\nprintf '%s' \"$CUBE_CACHE_PATH\"\n",
+    );
+    let result = ochetos_bin()
+        .current_dir(root.path())
+        .args(["--toolchain-dir", "tools", "--json", "cube", "--", "probe"])
+        .output()
+        .unwrap();
+    let json = parse_single_json(&result.stdout);
+    assert_eq!(result.status.code(), Some(0), "{json}");
+    let path = std::path::Path::new(json["data"]["stdout"].as_str().unwrap());
+    assert!(path.is_absolute() && path.ends_with("tools/cache"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn invalid_tool_environment_reports_structured_errors_without_leaking_values() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let root = TempDir::new("bad-environment");
+    write_mock_cube(root.path(), "#!/bin/sh\nexit 99\n");
+    let result = ochetos_bin()
+        .env("OCHETOS_TEST", std::ffi::OsStr::from_bytes(b"secret\xff"))
+        .arg("--toolchain-dir")
+        .arg(root.path())
+        .args(["--json", "cube", "--", "probe"])
+        .output()
+        .unwrap();
+    let json = parse_single_json(&result.stdout);
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(json["error"]["code"], "invalid_config");
+    assert!(!json.to_string().contains("secret"));
+    assert_eq!(result.stderr, [] as [u8; 0]);
+
+    let invalid = root.path().join("bad:path");
+    write_mock_cube(&invalid, "#!/bin/sh\nexit 99\n");
+    let result = ochetos_bin()
+        .arg("--toolchain-dir")
+        .arg(&invalid)
+        .args(["--json", "cube", "--", "probe"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(parse_single_json(&result.stdout)["error"]["code"], "io");
+}

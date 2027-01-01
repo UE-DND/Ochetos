@@ -14,7 +14,7 @@ use ochetos_core::cli_support::{
     skill_target_dir, uninstall_skill, uninstall_skill_if_target,
 };
 use ochetos_core::cmake_build::CMakeBuild;
-use ochetos_core::command_runner::{CancelToken, CommandRunner, ToolLog};
+use ochetos_core::command_runner::{CancelToken, CommandRunner, ToolLog, inherited_environment};
 use ochetos_core::cube_cli::{ChipConnection, ChipInformation, CubeCLI, CubeProgrammer};
 use ochetos_core::cube_installation::CubeInstallation;
 use ochetos_core::error::{ErrorCode, FlashProgress, OchetosError, Result};
@@ -310,7 +310,7 @@ pub fn tools(
         }
         ToolsAction::Env { format } => {
             let cli = with_cmd("tools.env", inst_cube(global))?;
-            let inherited: HashMap<String, String> = std::env::vars().collect();
+            let inherited = with_cmd("tools.env", inherited_environment())?;
             let logs = StreamLogs::new(mode, true, false, None);
             let additions = with_cmd(
                 "tools.env",
@@ -1101,13 +1101,12 @@ pub fn exec(
         .with_command(cmd));
     };
     let cli = with_cmd(cmd, inst_cube(global))?;
-    let inherited: HashMap<String, String> = std::env::vars().collect();
+    let mut env = with_cmd(cmd, inherited_environment())?;
     let env_logs = StreamLogs::new(mode, true, false, None);
-    let mut env = inherited.clone();
     env.extend(
         with_cmd(
             cmd,
-            cli.terminal_environment(&inherited, cancel, env_logs.stderr()),
+            cli.terminal_environment(&env, cancel, env_logs.stderr()),
         )
         .map_err(|f| attach_log_tail(f, mode, true, &env_logs))?,
     );

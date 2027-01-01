@@ -402,4 +402,5 @@ pub fn mock_cube_cli(cube_home: &Path, extra_env: HashMap<String, String>) -> Cu
         extra_env,
         CommandRunner::new(),
     )
+    .unwrap()
 }
