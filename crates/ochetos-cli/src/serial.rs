@@ -549,12 +549,13 @@ fn monitor_open(
     let mut json_output = String::new();
     let mut json_truncated = false;
     let mut batch = RxBatch::default();
+    let mut line_start = true;
 
     let mut display_rx = |text: &str, elapsed: Duration, batch: &mut RxBatch| -> Result<()> {
         match mode {
             OutputMode::Jsonl => {
                 batch.push(text, elapsed);
-                if let Some(event) = batch.take_ready(elapsed) {
+                while let Some(event) = batch.take_ready(elapsed, format) {
                     emit_event(mode, "rx", event);
                 }
             }
@@ -568,9 +569,10 @@ fn monitor_open(
             OutputMode::Human => {
                 let mut out = std::io::stdout().lock();
                 if timestamp {
-                    write!(out, "[{:>6}ms] ", elapsed.as_millis())?;
+                    write_timestamped(&mut out, &mut line_start, text, elapsed)?;
+                } else {
+                    out.write_all(text.as_bytes())?;
                 }
-                write!(out, "{text}")?;
                 out.flush()?;
             }
         }
@@ -683,6 +685,24 @@ fn monitor_open(
     Ok(Value::Object(payload))
 }
 
+// Timestamp logical lines, even if a driver read carries several lines or
+// splits a CRLF. The prefix belongs to the first fragment of each line.
+fn write_timestamped(
+    out: &mut impl Write,
+    line_start: &mut bool,
+    text: &str,
+    elapsed: Duration,
+) -> std::io::Result<()> {
+    for part in text.split_inclusive('\n') {
+        if *line_start {
+            write!(out, "[{:>6}ms] ", elapsed.as_millis())?;
+        }
+        out.write_all(part.as_bytes())?;
+        *line_start = part.ends_with('\n');
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct RxBatch {
     text: String,
@@ -705,8 +725,12 @@ impl RxBatch {
         self.text.push_str(text);
     }
 
-    fn take_ready(&mut self, now: Duration) -> Option<Value> {
-        let end = if self.text.len() >= RX_COALESCE_BYTES || self.wait(now).is_zero() {
+    fn take_ready(&mut self, now: Duration, format: SerialFormat) -> Option<Value> {
+        let end = if self.text.len() >= RX_COALESCE_BYTES {
+            // One read may expand to 12 KiB in HEX mode. Leave the remainder
+            // for the next event, without splitting a character or byte pair.
+            output_prefix(&self.text, format, RX_COALESCE_BYTES).len()
+        } else if self.wait(now).is_zero() {
             self.text.len()
         } else {
             self.text.rfind('\n')? + 1
@@ -882,20 +906,59 @@ mod tests {
     }
 
     #[test]
+    fn timestamps_follow_lines_across_fragmented_and_combined_reads() {
+        let mut output = Vec::new();
+        let mut start = true;
+        for (ms, text) in [(1, "boot"), (4, "ing\r"), (5, "\nready\n\nnext"), (7, "!")] {
+            write_timestamped(&mut output, &mut start, text, Duration::from_millis(ms)).unwrap();
+        }
+        assert_eq!(
+            output,
+            b"[     1ms] booting\r\n[     5ms] ready\n[     5ms] \n[     5ms] next!"
+        );
+    }
+
+    #[test]
+    fn jsonl_limits_large_reads_without_losing_characters_or_hex_pairs() {
+        for (format, text) in [
+            (SerialFormat::Text, "串口🛠".repeat(410)),
+            (
+                SerialFormat::Hex,
+                SerialHexView::new().append(&[0x5e; 4096]),
+            ),
+        ] {
+            let mut batch = RxBatch::default();
+            batch.push(&text, Duration::ZERO);
+            let mut received = String::new();
+            while let Some(event) = batch.take_ready(Duration::ZERO, format) {
+                let data = event["data"].as_str().unwrap();
+                assert!((1..=RX_COALESCE_BYTES).contains(&data.len()));
+                if format == SerialFormat::Hex {
+                    assert!(data.split_ascii_whitespace().all(|pair| pair == "5E"));
+                }
+                received.push_str(data);
+            }
+            assert!(batch.text.len() < RX_COALESCE_BYTES);
+            received.push_str(&batch.text);
+            assert_eq!(received, text);
+        }
+    }
+
+    #[test]
     fn streaming_rx_has_a_deadline_and_timestamps_the_remaining_suffix() {
         let mut batch = RxBatch::default();
         let ms = Duration::from_millis;
         batch.push("a", ms(5));
         batch.push("b\n后", ms(25));
         assert_eq!(
-            batch.take_ready(ms(25)),
+            batch.take_ready(ms(25), SerialFormat::Text),
             Some(json!({"tsMs":5,"data":"ab\n"}))
         );
         batch.push("续", ms(74));
         assert_eq!(batch.wait(ms(74)), ms(1));
-        assert_eq!(batch.take_ready(ms(74)), None);
+        assert_eq!(batch.take_ready(ms(74), SerialFormat::Text), None);
         assert_eq!(
-            batch.take_ready(ms(75)),
+            batch.take_ready(ms(75), SerialFormat::Text),
             Some(json!({"tsMs":25,"data":"后续"}))
         );
         assert_eq!(batch.wait(ms(80)), ms(50));
