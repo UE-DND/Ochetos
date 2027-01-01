@@ -7,13 +7,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Cancel, Confirm, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*, px,
 };
 use ochetos_core::cube_cli::ChipConnection;
-use ochetos_core::firmware_image::FirmwareInput;
+use ochetos_core::firmware_image::{FirmwareImage, FirmwareInput};
 use ochetos_core::l10n;
 use ochetos_core::stm32_workflow::{ConfirmedTarget, WorkflowAction};
 
@@ -128,8 +129,12 @@ impl Render for HardwareConfirmationModal {
         let firmware = pending.firmware.as_ref();
         let is_erase = firmware.is_none();
         let binary = firmware.filter(|f| f.starts.is_some());
-        let needs_address = binary.is_some();
-        let error = binary.and_then(|f| f.resolved_address().err());
+        let starts = binary.and_then(|f| f.starts.clone());
+        let address = binary.map_or(Ok(None), PendingFirmware::resolved_address);
+        let (start, error) = match address {
+            Ok(start) => (start, None),
+            Err(err) => (None, Some(err)),
+        };
         let show_error =
             error.is_some() && binary.is_some_and(|f| !f.address_input.trim().is_empty());
         let addr_input = self.addr_input.clone();
@@ -146,19 +151,30 @@ impl Render for HardwareConfirmationModal {
             pending.chip.details()
         );
         let file_label = firmware.map(|f| {
-            let (bytes, start) = match &f.input {
-                FirmwareInput::Addressed(image) => (
-                    image.byte_count(),
-                    image.segments().first().map(|s| s.address),
+            let (bytes, span) = match &f.input {
+                FirmwareInput::Addressed(image) => {
+                    let segments = image.segments();
+                    let span = segments
+                        .first()
+                        .zip(segments.last())
+                        .map(|(first, last)| first.address..last.range().end);
+                    (image.byte_count(), span)
+                }
+                FirmwareInput::Binary(bytes) => (
+                    bytes.len(),
+                    start.map(|addr| addr..addr + bytes.len() as u64),
                 ),
-                FirmwareInput::Binary(bytes) => (bytes.len(), None),
             };
             let size = l10n::tr_args("sheet.flash.bytes", &[&bytes.to_string()]);
-            let summary = match start {
-                Some(addr) => {
-                    l10n::tr_args("sheet.flash.start", &[&size, &format!("0x{addr:08X}")])
-                }
-                None => size,
+            let summary = if let Some(span) = span {
+                let key = if span.end - span.start == bytes as u64 {
+                    "sheet.flash.range"
+                } else {
+                    "sheet.flash.sparse"
+                };
+                l10n::tr_args(key, &[&size, &FirmwareImage::address_label(&span)])
+            } else {
+                size
             };
             v_flex()
                 .gap(px(4.))
@@ -169,8 +185,7 @@ impl Render for HardwareConfirmationModal {
                     cx,
                 ))
                 .child(
-                    Label::new(summary)
-                        .id("hw-write-size")
+                    LiveRegion::new("hw-write-size", summary)
                         .text_size(type_scale::CAPTION)
                         .text_color(cx.theme().secondary_foreground),
                 )
@@ -204,7 +219,8 @@ impl Render for HardwareConfirmationModal {
                 d.child(Alert::error("hw-erase-warn", l10n::tr("sheet.erase.description")).small())
             })
             .children(file_label)
-            .when(needs_address, |d| {
+            .when_some(starts, |d, starts| {
+                let default = format!("0x{:08X}", starts.start());
                 d.child(
                     v_flex()
                         .gap(px(4.))
@@ -221,10 +237,13 @@ impl Render for HardwareConfirmationModal {
                                     Button::new("fill-default-bin-addr")
                                         .ghost()
                                         .xsmall()
-                                        .label(l10n::tr("sheet.binary.fillDefaultAddress"))
+                                        .label(l10n::tr_args(
+                                            "sheet.binary.fillDefaultAddress",
+                                            &[&default],
+                                        ))
                                         .on_click(move |_, window, cx| {
                                             addr_input.update(cx, |st, cx| {
-                                                st.replace_all("0x08000000", window, cx);
+                                                st.replace_all(default.clone(), window, cx);
                                                 st.focus(window, cx);
                                             });
                                         }),
@@ -238,6 +257,28 @@ impl Render for HardwareConfirmationModal {
                                 .font_family(mono_font_family())
                                 .when(show_error, |i| i.border_color(cx.theme().danger)),
                         )
+                        .when(!show_error && start.is_none(), |d| {
+                            let hint = if starts.start() == starts.end() {
+                                l10n::tr_args(
+                                    "sheet.binary.onlyStart",
+                                    &[&format!("0x{:08X}", starts.start())],
+                                )
+                            } else {
+                                l10n::tr_args(
+                                    "sheet.binary.allowed",
+                                    &[
+                                        &format!("0x{:08X}", starts.start()),
+                                        &format!("0x{:08X}", starts.end()),
+                                    ],
+                                )
+                            };
+                            d.child(
+                                Label::new(hint)
+                                    .id("hw-address-hint")
+                                    .text_size(type_scale::CAPTION)
+                                    .text_color(cx.theme().secondary_foreground),
+                            )
+                        })
                         .when_some(error.filter(|_| show_error), |d, err| {
                             d.child(Alert::error("hw-addr-error", err.to_string()).small())
                         }),
@@ -268,6 +309,19 @@ mod tests {
     use gpui_kit::{ExternalPaths, TestAppContext, VisualTestContext, size, test::TestWindowExt};
     use ochetos_core::{cube_cli::ChipInformation, hardware::STLinkProbe};
     use uuid::Uuid;
+
+    fn assert_write_announcement(window: &Window, expected: &str) {
+        let tree: serde_json::Value =
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        assert!(
+            nodes.values().any(|node| {
+                let aria = &node["aria"];
+                aria["role"] == "Status" && aria["value"] == expected && aria["label"] == expected
+            }),
+            "missing announcement {expected}"
+        );
+    }
 
     fn pending_erase() -> PendingHardwareConfirmation {
         PendingHardwareConfirmation {
@@ -401,16 +455,17 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(window.find("hw-confirm-ok").disabled(), Some(true));
             assert_eq!(window.find("hw-file").value(), Some(expected_path.as_str()));
-            assert_eq!(
-                window.find("hw-write-size").value(),
-                Some(l10n::tr_args("sheet.flash.bytes", &["4"]).as_str())
-            );
+            assert_write_announcement(window, &l10n::tr_args("sheet.flash.bytes", &["4"]));
             let target = window.find("hw-target");
             let target = target.value().unwrap();
             assert!(target.contains("123") && target.contains("0x410"));
             assert_eq!(
                 window.find("hw-bin-address").label(),
                 Some(l10n::tr("sheet.binary.addressLabel").as_str())
+            );
+            assert_eq!(
+                window.find("hw-address-hint").value(),
+                Some(l10n::tr_args("sheet.binary.allowed", &["0x08000000", "0x080003FC"]).as_str())
             );
             window.click("hw-bin-address", cx);
             window.input("0x080003FD", cx);
@@ -446,6 +501,11 @@ mod tests {
                 .as_ref()
                 .unwrap();
             assert_eq!(firmware.resolved_address().unwrap(), Some(0x0800_03fc));
+            let size = l10n::tr_args("sheet.flash.bytes", &["4"]);
+            assert_write_announcement(
+                window,
+                &l10n::tr_args("sheet.flash.range", &[&size, "0x080003FC–0x080003FF"]),
+            );
             assert!(!confirm_pending_hardware(&ws, true, cx));
         });
     }
