@@ -8,13 +8,11 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{AnyElement, App, Entity, div, prelude::*, px};
 use ochetos_core::l10n::{self, byte_count};
 use ochetos_core::project::FlashMethod;
 use ochetos_core::stm32_workflow::WorkflowStage;
-use ochetos_core::updater::{UpdateAvailability, UpdateStatus};
 use ochetos_workbench::layout::ConsolePane;
 
 /// Height reserved for the workspace status bar at the bottom of the window.
@@ -111,24 +109,6 @@ pub fn render_status_bar(ws: &Workspace, owner: &Entity<Workspace>, cx: &App) ->
             (label, cx.theme().info)
         },
     );
-    let update = match (&ws.updater.status, &ws.updater.availability) {
-        (
-            UpdateStatus::Downloading {
-                received,
-                expected: Some(total),
-            },
-            _,
-        ) if *total > 0 => Some(format!("{}%", received.saturating_mul(100) / total)),
-        (
-            _,
-            Some(
-                UpdateAvailability::Downloadable { version, .. }
-                | UpdateAvailability::Announcement { version, .. },
-            ),
-        ) => Some(l10n::tr_args("settings.updates.available", &[version])),
-        _ => None,
-    };
-
     let mut bar = StatusBar::new()
         .h(px(STATUS_BAR_HEIGHT))
         .px(px(12.))
@@ -155,9 +135,6 @@ pub fn render_status_bar(ws: &Workspace, owner: &Entity<Workspace>, cx: &App) ->
             .disabled(!task.can_cancel())
             .on_click(ui::ws_click(owner, Workspace::stop_active_task)),
         );
-    }
-    if let Some(t) = update {
-        bar = bar.right(ui::outline_tag(Tag::info(), t));
     }
 
     if let Some(t) = tab {
