@@ -404,7 +404,9 @@ pub fn run(
                     None
                 };
 
+                cancel.check()?;
                 let device = resolve_serial_port(&port)?;
+                cancel.check()?;
                 let open = OpenSerial::open(device, &settings)?;
 
                 if let Some((cli, connection, method, options)) = reset_plan {
@@ -663,6 +665,7 @@ fn monitor_open(
     let stop_reason = stop_reason?;
     tail_result?;
     check_output()?;
+    cancel.check()?;
     let mut payload = serde_json::Map::new();
     payload.insert("port".into(), json!(conn.device.id));
     payload.insert("rxBytes".into(), json!(rx_bytes));
@@ -754,29 +757,21 @@ pub fn select_serial_from_list(
                 .collect::<Vec<_>>()
         }))
     };
-    if let Some(port_id) = port {
-        let matched = devices.iter().find(|d| {
-            if cfg!(target_os = "windows") {
-                d.id.eq_ignore_ascii_case(port_id)
-            } else {
-                d.id == port_id
-            }
-        });
-        return matched.cloned().ok_or_else(|| {
-            CommandFailure::from_error(OchetosError::coded_args(
-                ErrorCode::DeviceNotFound,
-                "cli.deviceNotFound",
-                &[&kind],
-            ))
-        });
-    }
-    if let Some(sn) = usb_sn {
-        let matched: Vec<&SerialDevice> = devices
+    if port.is_some() || usb_sn.is_some() {
+        let matched: Vec<_> = devices
             .iter()
             .filter(|d| {
-                d.usb_identity
-                    .as_ref()
-                    .is_some_and(|u| u.serial_number == sn)
+                port.is_none_or(|id| {
+                    if cfg!(target_os = "windows") {
+                        d.id.eq_ignore_ascii_case(id)
+                    } else {
+                        d.id == id
+                    }
+                }) && usb_sn.is_none_or(|sn| {
+                    d.usb_identity
+                        .as_ref()
+                        .is_some_and(|u| u.serial_number == sn)
+                })
             })
             .collect();
         return match matched.as_slice() {

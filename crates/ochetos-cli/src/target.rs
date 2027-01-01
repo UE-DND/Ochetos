@@ -338,6 +338,24 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_port_paths_require_an_unambiguous_device_identity() {
+        let ports = [usb_serial("COM3", "A"), usb_serial("COM3", "B")];
+        let error = select_serial_from_list(Some("COM3"), None, &ports).unwrap_err();
+        assert_eq!(error.error.code(), ErrorCode::DeviceAmbiguous);
+        assert_eq!(
+            error.partial_data.unwrap()["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            select_serial_from_list(None, Some("B"), &ports).unwrap(),
+            ports[1]
+        );
+    }
+
+    #[test]
     fn serial_selection_prefers_unique_usb_and_rejects_ambiguity() {
         let builtin = SerialDevice {
             id: "/dev/cu.debug".into(),
