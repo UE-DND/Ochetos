@@ -96,9 +96,7 @@ impl Workspace {
                 changed.push(owner);
             }
         }
-        for owner in changed {
-            self.persist_target_prefs(owner);
-        }
+        self.persist_targets(changed);
         for owner in waiting {
             self.retry_monitor(owner, cx);
         }

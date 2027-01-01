@@ -834,35 +834,42 @@ impl Workspace {
         }
     }
 
+    /// Store a single manual change immediately. A hardware scan batches all owners.
     pub fn persist_target_prefs(&mut self, id: impl Into<Target>) {
-        match id.into() {
-            Target::Flash => {
-                self.store.data_mut().flash_preferences = self.flash.state.prefs.clone();
-            }
-            Target::Serial => {
-                self.store.data_mut().serial_preferences = self.serial.state.prefs.clone();
-            }
-            Target::Project(id) => {
-                let Some(proj) = self
-                    .projects
-                    .iter()
-                    .find(|p| p.entry.id == id)
-                    .map(|p| &p.state)
-                else {
-                    return;
-                };
-                if let Some(err) = &proj.corrupt_prefs_error {
-                    self.set_banner(theme::CalloutKind::Danger, err.clone());
-                    return;
-                }
-                if let Err(err) = self.store.set_project_prefs(id, &proj.prefs) {
-                    self.set_banner(theme::CalloutKind::Danger, err.to_string());
-                    return;
-                }
-            }
-        }
-        self.save_preferences();
+        self.persist_targets([id.into()]);
     }
+
+    fn persist_targets(&mut self, owners: impl IntoIterator<Item = Target>) {
+        let mut changed = false;
+        for owner in owners {
+            match owner {
+                Target::Flash => {
+                    self.store.data_mut().flash_preferences = self.flash.state.prefs.clone();
+                }
+                Target::Serial => {
+                    self.store.data_mut().serial_preferences = self.serial.state.prefs.clone();
+                }
+                Target::Project(id) => {
+                    let Some(project) = self.projects.iter().find(|p| p.entry.id == id) else {
+                        continue;
+                    };
+                    if let Some(err) = &project.state.corrupt_prefs_error {
+                        self.set_banner(theme::CalloutKind::Danger, err.clone());
+                        continue;
+                    }
+                    if let Err(err) = self.store.set_project_prefs(id, &project.state.prefs) {
+                        self.set_banner(theme::CalloutKind::Danger, err.to_string());
+                        continue;
+                    }
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.save_preferences();
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.active_task.is_some()
             || matches!(self.updater.status, UpdateStatus::Installing)
