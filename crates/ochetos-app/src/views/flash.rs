@@ -113,26 +113,7 @@ pub fn render(
                 let w = owner.read(cx);
                 let id = Target::Flash;
                 let conn = w.resolve_connection(id).map(|(c, _)| c);
-                let conflict = w.flash_conflict(id).is_some();
                 let disabled = !w.can_program(id);
-                let conflict_clickable = conflict && !w.busy() && conn.is_ok();
-                let conflict_item = |label: String| {
-                    let owner = owner.clone();
-                    let render_label = label.clone();
-                    PopupMenuItem::element(move |_, cx| {
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .cursor_not_allowed()
-                            .child(render_label.clone())
-                    })
-                    .accessibility_label(label)
-                    .on_click(move |_, _, cx| {
-                        owner.update(cx, |w, cx| {
-                            w.report_flash_conflict(id, cx);
-                        });
-                    })
-                };
-
                 let ob = if let Ok(c @ ochetos_core::cube_cli::ChipConnection::Swd(_)) = &conn {
                     Some(c.clone())
                 } else {
@@ -147,9 +128,7 @@ pub fn render(
                         w.run_workflow(id, WorkflowAction::ResetTarget, None, None, cx);
                     },
                 ))
-                .item(if conflict_clickable {
-                    conflict_item(l10n::tr("action.optionBytesEllipsis"))
-                } else {
+                .item({
                     ui::menu_item(
                         l10n::tr("action.optionBytesEllipsis"),
                         disabled || ob.is_none(),
@@ -161,9 +140,7 @@ pub fn render(
                         },
                     )
                 })
-                .item(if conflict_clickable {
-                    conflict_item(l10n::tr("action.backupFlashEllipsis"))
-                } else {
+                .item({
                     PopupMenuItem::new(l10n::tr("action.backupFlashEllipsis"))
                         .disabled(disabled)
                         .on_click(move |_, _, cx| {
@@ -186,9 +163,7 @@ pub fn render(
                             }
                         })
                 })
-                .item(if conflict_clickable {
-                    conflict_item(l10n::tr("action.eraseFlashEllipsis"))
-                } else {
+                .item({
                     ui::menu_item(
                         l10n::tr("action.eraseFlashEllipsis"),
                         disabled,
