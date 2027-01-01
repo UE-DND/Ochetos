@@ -27,6 +27,27 @@ pub enum FindTarget {
     Terminal(WeakEntity<ProjectTerminalView>),
 }
 
+impl FindTarget {
+    const fn label_key(&self) -> &'static str {
+        match self {
+            Self::Terminal(_) => "search.terminal",
+            Self::Console {
+                kind: ConsoleKind::ToolLog,
+                ..
+            } => "search.tools",
+            Self::Console {
+                kind: ConsoleKind::Serial,
+                ..
+            } => "search.serial",
+            Self::Console {
+                target: Some(Target::Flash),
+                ..
+            } => "search.flash",
+            Self::Console { .. } => "search.build",
+        }
+    }
+}
+
 /// Snapshot of the target's active search state for rendering the find bar.
 #[derive(Clone, Debug, Default)]
 pub struct FindSnapshot {
@@ -127,8 +148,7 @@ impl ConsoleFindBar {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let input =
-                InputState::new(window, cx).placeholder(l10n::tr("action.searchActiveConsole"));
+            let input = InputState::new(window, cx).placeholder(l10n::tr(target.label_key()));
             if let FindTarget::Console { kind, target } = target
                 && let Some(tab) = ws.read(cx).console_tab(kind, target)
             {
@@ -156,7 +176,7 @@ impl ConsoleFindBar {
             if language != next {
                 language = next;
                 this.input.update(cx, |field, cx| {
-                    field.set_placeholder(l10n::tr("action.searchActiveConsole"), window, cx);
+                    field.set_placeholder(l10n::tr(this.target.label_key()), window, cx);
                 });
             }
         });
@@ -264,7 +284,6 @@ fn option_button(
         .ghost()
         .xsmall()
         .compact()
-        .tab_stop(false)
         .selected(active)
         .toggled(active)
         .icon(icon(icon_name))
@@ -278,7 +297,9 @@ impl Render for ConsoleFindBar {
         let snap = self.snapshot(cx);
         let has_query = !snap.query.is_empty();
         let has_error = snap.error.is_some();
-        let status = if has_error {
+        let status = if has_error && !snap.options.regex {
+            l10n::tr("search.tooLong")
+        } else if has_error {
             l10n::tr("search.invalidRegex")
         } else if !has_query {
             String::new()
@@ -355,11 +376,11 @@ impl Render for ConsoleFindBar {
                     .child(
                         Input::new(&self.input)
                             .id("find-input")
-                            .aria_label(l10n::tr("action.searchActiveConsole"))
+                            .role(gpui_kit::Role::SearchInput)
+                            .aria_label(l10n::tr(self.target.label_key()))
                             .small()
                             .cleanable(true)
                             .bordered(!has_error)
-                            .focus_bordered(!has_error)
                             .prefix(
                                 icon(IconName::Search)
                                     .size(px(13.))
@@ -545,6 +566,13 @@ mod tests {
             });
             let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
             let nodes = tree["nodes"].as_object().unwrap();
+            assert!(
+                nodes.values().any(|node| {
+                    node["aria"]["role"] == "SearchInput"
+                        && node["aria"]["label"] == l10n::tr("search.flash")
+                }),
+                "{tree}"
+            );
             let status = nodes
                 .values()
                 .find(|n| n["aria"]["role"] == "Status")

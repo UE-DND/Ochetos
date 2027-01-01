@@ -34,64 +34,65 @@ impl SearchOptions {
     }
 }
 
-#[derive(Clone, Debug)]
-enum QueryMatcher {
-    Literal { query: String, case_sensitive: bool },
-    Regex(regex::Regex),
-}
-
 /// Pre-compiled literal or regular-expression search query.
 #[derive(Clone, Debug)]
 pub struct CompiledSearchQuery {
-    matcher: QueryMatcher,
+    matcher: regex::Regex,
     whole_word: bool,
 }
 
 impl CompiledSearchQuery {
-    /// Compiles `query` according to `options`.
-    ///
-    /// Returns `Ok(None)` when `query` is empty, or `Err(message)` when `options.regex` is enabled
-    /// and `query` is not a valid regular expression.
+    /// Compiles a query, returning no matcher for empty input and an error for
+    /// invalid expressions or patterns exceeding the regex compiler's size limit.
     pub fn compile(query: &str, options: SearchOptions) -> Result<Option<Self>, String> {
         if query.is_empty() {
             return Ok(None);
         }
-        let matcher = if options.regex {
-            let compiled = RegexBuilder::new(query)
-                .case_insensitive(!options.case_sensitive)
-                .build()
-                .map_err(|err| err.to_string())?;
-            QueryMatcher::Regex(compiled)
+        // Use the same Unicode case folding and original UTF-8 offsets in both
+        // modes. Escaping once avoids allocating a lowercase offset map per row.
+        let literal;
+        let pattern = if options.regex {
+            query
         } else {
-            QueryMatcher::Literal {
-                // Match the same per-character mapping used for non-ASCII rows.
-                query: if options.case_sensitive {
-                    query.to_string()
-                } else {
-                    query.chars().flat_map(char::to_lowercase).collect()
-                },
-                case_sensitive: options.case_sensitive,
-            }
+            literal = regex::escape(query);
+            &literal
         };
+        let matcher = RegexBuilder::new(pattern)
+            .case_insensitive(!options.case_sensitive)
+            .build()
+            .map_err(|err| err.to_string())?;
         Ok(Some(Self {
             matcher,
             whole_word: options.whole_word,
         }))
     }
 
-    /// Finds all non-overlapping matching byte ranges in `text`.
+    /// Finds nonempty, non-overlapping matching byte ranges in the original text.
     #[must_use]
     pub fn find_ranges(&self, text: &str) -> Vec<Range<usize>> {
-        if text.is_empty() {
-            return Vec::new();
+        if !self.whole_word {
+            return self
+                .matcher
+                .find_iter(text)
+                .filter(|m| !m.is_empty())
+                .map(|m| m.range())
+                .collect();
         }
-        match &self.matcher {
-            QueryMatcher::Literal {
-                query,
-                case_sensitive,
-            } => find_literal_ranges(text, query, *case_sensitive, self.whole_word),
-            QueryMatcher::Regex(regex) => find_regex_ranges(text, regex, self.whole_word),
+        let mut ranges = Vec::new();
+        let mut pos = 0;
+        while let Some(hit) = self.matcher.find_at(text, pos) {
+            let range = hit.range();
+            if !range.is_empty() && matches_whole_word(text, &range) {
+                pos = range.end;
+                ranges.push(range);
+            } else if range.start < text.len() {
+                // A rejected match may overlap the next valid whole word.
+                pos = text.ceil_char_boundary(range.start + 1);
+            } else {
+                break;
+            }
         }
+        ranges
     }
 }
 
@@ -484,15 +485,19 @@ impl SearchHistory {
     }
 }
 
-/// Finds non-overlapping case-insensitive literal byte ranges in `text`.
-#[must_use]
-pub fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    let lowered: String = query.chars().flat_map(char::to_lowercase).collect();
-    find_literal_ranges(text, &lowered, false, false)
-}
-
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+    // Match the regex engine's word boundaries, including combining marks.
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        #[expect(
+            clippy::expect_used,
+            reason = "fixed Unicode class compiled in regression tests"
+        )]
+        regex::Regex::new(r"\w").expect("valid Unicode word class")
+    });
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_';
+    }
+    WORD.is_match(ch.encode_utf8(&mut [0; 4]))
 }
 
 fn matches_whole_word(text: &str, range: &Range<usize>) -> bool {
@@ -514,115 +519,6 @@ fn matches_whole_word(text: &str, range: &Range<usize>) -> bool {
         return false;
     }
     true
-}
-
-fn next_char_boundary(text: &str, pos: usize) -> usize {
-    text[pos..]
-        .chars()
-        .next()
-        .map_or(text.len() + 1, |ch| pos + ch.len_utf8())
-}
-
-fn find_literal_ranges(
-    text: &str,
-    query: &str,
-    case_sensitive: bool,
-    whole_word: bool,
-) -> Vec<Range<usize>> {
-    if query.is_empty() || text.is_empty() {
-        return Vec::new();
-    }
-
-    if case_sensitive {
-        let mut ranges = Vec::new();
-        let mut search_from = 0;
-        while let Some(rel) = text[search_from..].find(query) {
-            let start = search_from + rel;
-            let end = start + query.len();
-            let range = start..end;
-            if !whole_word || matches_whole_word(text, &range) {
-                ranges.push(range);
-                search_from = end;
-            } else {
-                search_from = next_char_boundary(text, start);
-            }
-        }
-        return ranges;
-    }
-
-    if text.is_ascii() && query.is_ascii() {
-        let text_bytes = text.as_bytes();
-        let query_bytes = query.as_bytes();
-        let mut ranges = Vec::new();
-        let mut pos = 0;
-        while pos + query_bytes.len() <= text_bytes.len() {
-            if text_bytes[pos..pos + query_bytes.len()].eq_ignore_ascii_case(query_bytes) {
-                let range = pos..pos + query_bytes.len();
-                if !whole_word || matches_whole_word(text, &range) {
-                    ranges.push(range);
-                    pos += query_bytes.len();
-                } else {
-                    pos += 1;
-                }
-            } else {
-                pos += 1;
-            }
-        }
-        return ranges;
-    }
-
-    // Unicode-safe fallback: build lowered char stream with original byte bounds per char.
-    let mut lowered = String::with_capacity(text.len());
-    let mut byte_bounds: Vec<(usize, usize)> = Vec::with_capacity(text.len());
-    for (orig_start, ch) in text.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
-            lowered.push(lc);
-            byte_bounds.resize(lowered.len(), (orig_start, orig_end));
-        }
-    }
-    let mut ranges = Vec::new();
-    let mut search_from = 0;
-    while let Some(rel) = lowered[search_from..].find(query) {
-        let start = search_from + rel;
-        let end = start + query.len();
-        if let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
-            (byte_bounds.get(start), byte_bounds.get(end - 1))
-            && text.is_char_boundary(orig_start)
-            && text.is_char_boundary(orig_end)
-        {
-            let range = orig_start..orig_end;
-            if !whole_word || matches_whole_word(text, &range) {
-                ranges.push(range);
-                search_from = end;
-                continue;
-            }
-        }
-        search_from = next_char_boundary(&lowered, start);
-    }
-    ranges
-}
-
-fn find_regex_ranges(text: &str, regex: &regex::Regex, whole_word: bool) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut pos = 0;
-    while pos <= text.len() {
-        let Some(matched) = regex.find_at(text, pos) else {
-            break;
-        };
-        let range = matched.range();
-        if range.is_empty() {
-            pos = next_char_boundary(text, range.start);
-            continue;
-        }
-        if !whole_word || matches_whole_word(text, &range) {
-            pos = range.end;
-            ranges.push(range);
-        } else {
-            pos = next_char_boundary(text, range.start);
-        }
-    }
-    ranges
 }
 
 #[cfg(test)]
@@ -660,9 +556,52 @@ mod tests {
     #[test]
     fn unicode_case_insensitive_returns_valid_byte_slices() {
         let text = "İndex 测试 ERROR";
-        let ranges = find_case_insensitive_ranges(text, "error");
+        let ranges = CompiledSearchQuery::compile("error", SearchOptions::default())
+            .unwrap()
+            .unwrap()
+            .find_ranges(text);
         assert_eq!(ranges.len(), 1);
         assert_eq!(&text[ranges[0].clone()], "ERROR");
+    }
+
+    #[test]
+    fn literal_search_folds_final_sigma_and_escapes_regex_syntax() {
+        let search = CompiledSearchQuery::compile("ΟΣ[1].*", SearchOptions::default())
+            .unwrap()
+            .unwrap();
+        let text = "中 ος[1].* ΟΣ1fake ΟΣ[1].*";
+        let hits: Vec<_> = search
+            .find_ranges(text)
+            .into_iter()
+            .map(|r| &text[r])
+            .collect();
+        assert_eq!(hits, ["ος[1].*", "ΟΣ[1].*"]);
+    }
+
+    #[test]
+    fn whole_words_keep_combining_marks_and_retry_overlapping_candidates() {
+        for regex in [false, true] {
+            let options = SearchOptions {
+                whole_word: true,
+                regex,
+                ..Default::default()
+            };
+            let search = CompiledSearchQuery::compile("cafe", options)
+                .unwrap()
+                .unwrap();
+            let text = "cafe\u{301} cafe café";
+            assert_eq!(
+                search.find_ranges(text),
+                std::iter::once(7..11).collect::<Vec<_>>()
+            );
+            let overlap = CompiledSearchQuery::compile("a a", options)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                overlap.find_ranges("xa a a"),
+                std::iter::once(3..6).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -835,7 +774,10 @@ mod tests {
     #[test]
     fn unicode_literal_matches_itself_and_keeps_original_byte_offsets() {
         let text = "中文 ΟΣ";
-        let hits = find_case_insensitive_ranges(text, "ΟΣ");
+        let hits = CompiledSearchQuery::compile("ΟΣ", SearchOptions::default())
+            .unwrap()
+            .unwrap()
+            .find_ranges(text);
         assert_eq!(hits.len(), 1);
         assert_eq!(&text[hits[0].clone()], "ΟΣ");
     }
