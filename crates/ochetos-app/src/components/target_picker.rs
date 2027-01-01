@@ -33,12 +33,30 @@ pub fn target_picker(
             .prefs
             .selected_probe_id
             .and_then(|id| ws.probes.iter().find(|p| p.id == id))
-            .map_or_else(|| l10n::tr("issue.noSTLink"), |p| p.label.clone()),
+            .map_or_else(
+                || {
+                    l10n::tr(if ws.probes.is_empty() {
+                        "issue.noSTLink"
+                    } else {
+                        "quickbar.selectProbe"
+                    })
+                },
+                |p| p.label.clone(),
+            ),
         FlashMethod::Dfu => proj
             .prefs
             .selected_dfu_id
             .and_then(|id| ws.dfu_devices.iter().find(|d| d.id == id))
-            .map_or_else(|| l10n::tr("issue.noDFU"), |d| d.label.clone()),
+            .map_or_else(
+                || {
+                    l10n::tr(if ws.dfu_devices.is_empty() {
+                        "issue.noDFU"
+                    } else {
+                        "quickbar.selectDfu"
+                    })
+                },
+                |d| d.label.clone(),
+            ),
         FlashMethod::Uart => proj
             .prefs
             .selected_flash_port
@@ -90,140 +108,147 @@ pub fn target_picker(
                 }),
             ),
         )
-        .child(div().min_w(px(0.)).flex_shrink(1.).child(
-            ui::compact_dropdown_button("qb-hw-btn", hw_label).dropdown_menu(
-                move |mut menu, window, cx| {
-                    let w = ws_hw.read(cx);
-                    let busy = w.busy();
-                    let Some(proj) = w.target(target) else {
-                        return menu;
-                    };
-                    let method = proj.prefs.configuration.flash;
-                    let empty = match method {
-                        FlashMethod::Swd => w.probes.is_empty(),
-                        FlashMethod::Dfu => w.dfu_devices.is_empty(),
-                        FlashMethod::Uart => w.serial_devices.is_empty(),
-                    };
-                    if empty {
-                        menu = menu.label(l10n::tr(match method {
-                            FlashMethod::Swd => "issue.noSTLink",
-                            FlashMethod::Dfu => "issue.noDFU",
-                            FlashMethod::Uart => "issue.noSerialPort",
-                        }));
-                    }
-                    let options = proj.prefs.configuration.flash_options.clone();
-                    match method {
-                        FlashMethod::Swd => {
-                            let selected = proj.prefs.selected_probe_id;
-                            for probe in &w.probes {
-                                let pid = probe.id;
-                                menu = menu.item(ui::target_pref_item(
-                                    probe.label.clone(),
-                                    selected == Some(pid),
-                                    busy,
-                                    &ws_hw,
-                                    target,
-                                    move |p| p.prefs.selected_probe_id = Some(pid),
-                                ));
+        .child(
+            div().min_w(px(0.)).flex_shrink(1.).child(
+                ui::compact_dropdown_button("qb-hw-btn", hw_label.clone())
+                    .tooltip(hw_label)
+                    .dropdown_menu(move |mut menu, window, cx| {
+                        menu = menu.accessibility_label(l10n::tr("quickbar.hardware"));
+                        let w = ws_hw.read(cx);
+                        let busy = w.busy();
+                        let Some(proj) = w.target(target) else {
+                            return menu;
+                        };
+                        let method = proj.prefs.configuration.flash;
+                        let empty = match method {
+                            FlashMethod::Swd => w.probes.is_empty(),
+                            FlashMethod::Dfu => w.dfu_devices.is_empty(),
+                            FlashMethod::Uart => w.serial_devices.is_empty(),
+                        };
+                        if empty {
+                            menu = menu.label(l10n::tr(match method {
+                                FlashMethod::Swd => "issue.noSTLink",
+                                FlashMethod::Dfu => "issue.noDFU",
+                                FlashMethod::Uart => "issue.noSerialPort",
+                            }));
+                        }
+                        let options = proj.prefs.configuration.flash_options.clone();
+                        match method {
+                            FlashMethod::Swd => {
+                                let selected = proj.prefs.selected_probe_id;
+                                for probe in &w.probes {
+                                    let pid = probe.id;
+                                    menu = menu.item(ui::target_pref_item(
+                                        probe.label.clone(),
+                                        selected == Some(pid),
+                                        busy,
+                                        &ws_hw,
+                                        target,
+                                        move |p| p.prefs.selected_probe_id = Some(pid),
+                                    ));
+                                }
+                            }
+                            FlashMethod::Dfu => {
+                                let selected = proj.prefs.selected_dfu_id;
+                                for dev in &w.dfu_devices {
+                                    let did = dev.id;
+                                    menu = menu.item(ui::target_pref_item(
+                                        dev.label.clone(),
+                                        selected == Some(did),
+                                        busy,
+                                        &ws_hw,
+                                        target,
+                                        move |p| p.prefs.selected_dfu_id = Some(did),
+                                    ));
+                                }
+                            }
+                            FlashMethod::Uart => {
+                                let selected = proj.prefs.selected_flash_port.clone();
+                                for dev in &w.serial_devices {
+                                    let did = dev.id.clone();
+                                    menu = menu.item(ui::target_pref_item(
+                                        dev.label.clone(),
+                                        selected.as_deref() == Some(did.as_str()),
+                                        busy,
+                                        &ws_hw,
+                                        target,
+                                        move |p| {
+                                            p.auto_selection.record_manual_flash_port(Some(&did));
+                                            p.prefs.selected_flash_port = Some(did.clone());
+                                        },
+                                    ));
+                                }
                             }
                         }
-                        FlashMethod::Dfu => {
-                            let selected = proj.prefs.selected_dfu_id;
-                            for dev in &w.dfu_devices {
-                                let did = dev.id;
-                                menu = menu.item(ui::target_pref_item(
-                                    dev.label.clone(),
-                                    selected == Some(did),
-                                    busy,
-                                    &ws_hw,
-                                    target,
-                                    move |p| p.prefs.selected_dfu_id = Some(did),
-                                ));
-                            }
-                        }
-                        FlashMethod::Uart => {
-                            let selected = proj.prefs.selected_flash_port.clone();
-                            for dev in &w.serial_devices {
-                                let did = dev.id.clone();
-                                menu = menu.item(ui::target_pref_item(
-                                    dev.label.clone(),
-                                    selected.as_deref() == Some(did.as_str()),
-                                    busy,
-                                    &ws_hw,
-                                    target,
-                                    move |p| {
-                                        p.auto_selection.record_manual_flash_port(Some(&did));
-                                        p.prefs.selected_flash_port = Some(did.clone());
+                        if method != FlashMethod::Dfu {
+                            let swd = method == FlashMethod::Swd;
+                            menu = menu.separator();
+                            if swd {
+                                let owner = ws_hw.clone();
+                                menu = menu.submenu(
+                                    l10n::tr("quickbar.swd.mode"),
+                                    window,
+                                    cx,
+                                    move |mut sub, _, _| {
+                                        for (mode, key) in [
+                                            (SwdConnectMode::Normal, "quickbar.swd.modeNormal"),
+                                            (
+                                                SwdConnectMode::UnderReset,
+                                                "quickbar.swd.modeUnderReset",
+                                            ),
+                                        ] {
+                                            sub = sub.item(ui::target_pref_item(
+                                                l10n::tr(key),
+                                                options.swd_mode == mode,
+                                                busy,
+                                                &owner,
+                                                target,
+                                                move |p| {
+                                                    p.prefs.configuration.flash_options.swd_mode =
+                                                        mode;
+                                                },
+                                            ));
+                                        }
+                                        sub
                                     },
-                                ));
+                                );
                             }
-                        }
-                    }
-                    if method != FlashMethod::Dfu {
-                        let swd = method == FlashMethod::Swd;
-                        menu = menu.separator();
-                        if swd {
                             let owner = ws_hw.clone();
+                            let selected = if swd {
+                                options.swd_frequency_khz
+                            } else {
+                                Some(options.uart_baud_rate)
+                            };
                             menu = menu.submenu(
-                                l10n::tr("quickbar.swd.mode"),
+                                l10n::tr(if swd {
+                                    "quickbar.swd.frequency"
+                                } else {
+                                    "quickbar.uart.flashBaud"
+                                }),
                                 window,
                                 cx,
-                                move |mut sub, _, _| {
-                                    for (mode, key) in [
-                                        (SwdConnectMode::Normal, "quickbar.swd.modeNormal"),
-                                        (SwdConnectMode::UnderReset, "quickbar.swd.modeUnderReset"),
-                                    ] {
-                                        sub = sub.item(ui::target_pref_item(
-                                            l10n::tr(key),
-                                            options.swd_mode == mode,
-                                            busy,
-                                            &owner,
-                                            target,
-                                            move |p| {
-                                                p.prefs.configuration.flash_options.swd_mode = mode;
-                                            },
-                                        ));
-                                    }
-                                    sub
+                                move |sub, _, _| {
+                                    ui::connection_rates(sub, &owner, target, swd, selected, busy)
                                 },
                             );
                         }
-                        let owner = ws_hw.clone();
-                        let selected = if swd {
-                            options.swd_frequency_khz
-                        } else {
-                            Some(options.uart_baud_rate)
-                        };
-                        menu = menu.submenu(
-                            l10n::tr(if swd {
-                                "quickbar.swd.frequency"
-                            } else {
-                                "quickbar.uart.flashBaud"
-                            }),
-                            window,
-                            cx,
-                            move |sub, _, _| {
-                                ui::connection_rates(sub, &owner, target, swd, selected, busy)
-                            },
-                        );
-                    }
-                    menu.separator()
-                        .item(ui::menu_item(
-                            l10n::tr("action.refreshDevices"),
-                            false,
-                            &ws_hw,
-                            Workspace::refresh_hardware,
-                        ))
-                        .item(ui::menu_item(
-                            l10n::tr("help.openDevices"),
-                            false,
-                            &ws_hw,
-                            |w, cx| {
-                                w.navigate(crate::preferences::Page::Devices, cx);
-                            },
-                        ))
-                },
+                        menu.separator()
+                            .item(ui::menu_item(
+                                l10n::tr("action.refreshDevices"),
+                                false,
+                                &ws_hw,
+                                Workspace::refresh_hardware,
+                            ))
+                            .item(ui::menu_item(
+                                l10n::tr("help.openDevices"),
+                                false,
+                                &ws_hw,
+                                |w, cx| {
+                                    w.navigate(crate::preferences::Page::Devices, cx);
+                                },
+                            ))
+                    }),
             ),
-        ))
+        )
         .into_any_element()
 }
