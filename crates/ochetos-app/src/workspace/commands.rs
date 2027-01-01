@@ -81,7 +81,9 @@ pub fn register_keybindings(cx: &mut App) {
     );
 }
 
-pub fn register_menus(cx: &App) {
+/// Installs the localized application menus and reconnects the native Window menu.
+pub fn register_menus(cx: &mut App) {
+    let window_title = l10n::tr("menu.window");
     cx.set_menus([
         Menu::new("Ochetos").items([
             MenuItem::action(l10n::tr("menu.about"), OpenSettings),
@@ -132,11 +134,12 @@ pub fn register_menus(cx: &App) {
             MenuItem::action(l10n::tr("action.findNext"), FindNextMatch),
             MenuItem::action(l10n::tr("action.findPrevious"), FindPrevMatch),
         ]),
-        Menu::new(l10n::tr("menu.window")).items([
+        Menu::new(window_title.clone()).items([
             MenuItem::action(l10n::tr("action.minimize"), MinimizeWindow),
             MenuItem::action(l10n::tr("action.zoom"), ZoomWindow),
             MenuItem::separator(),
             MenuItem::action(l10n::tr("action.closeWindow"), CloseWindow),
         ]),
     ]);
+    gpui_kit::component::menu::set_window_menu(&window_title, cx);
 }
