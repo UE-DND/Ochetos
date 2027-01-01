@@ -581,6 +581,8 @@ impl Workspace {
             let auto_reconnect = p.prefs.auto_reconnect;
             let timestamps = p.prefs.show_timestamps;
             let next = &p.prefs.configuration.cmake;
+            let rediscover =
+                previous.build_type != next.build_type && next.toolchain_file.is_some();
             if previous != *next
                 && let Target::Project(pid) = id
             {
@@ -590,6 +592,7 @@ impl Workspace {
                     project.last_artifact = None;
                     if reset_targets {
                         project.targets.clear();
+                        project.needs_discovery = true;
                     }
                 }
             }
@@ -604,6 +607,9 @@ impl Workspace {
                 }
             }
             self.persist_target_prefs(id);
+            if rediscover {
+                self.discover_if_ready(cx);
+            }
             cx.notify();
         }
     }
@@ -633,8 +639,10 @@ impl Workspace {
                 let (names, selected) =
                     CMakeBuild::select_preset(&names, &p.state.prefs.configuration.cmake, true);
                 p.presets = names;
-                p.state.prefs.configuration.cmake.configure_preset = selected;
-                self.persist_target_prefs(id);
+                if p.state.prefs.configuration.cmake.configure_preset != selected {
+                    p.state.prefs.configuration.cmake.configure_preset = selected;
+                    self.persist_target_prefs(id);
+                }
                 self.discover_if_ready(cx);
             }
             Err(err) => self.report_error(err, cx),
@@ -879,7 +887,7 @@ impl Workspace {
             || !self.reading_chips.is_empty()
     }
 
-    pub fn choose_toolchain(&mut self, id: Uuid, path: PathBuf, cx: &mut Context<'_, Self>) {
+    pub fn choose_toolchain(&mut self, id: Uuid, path: &Path, cx: &mut Context<'_, Self>) {
         if self.busy() {
             return;
         }
@@ -890,17 +898,17 @@ impl Workspace {
             Ok(file) => file,
             Err(e) => return self.report_error(e, cx),
         };
-        let Some(rel) = file
-            .strip_prefix(&p.entry.path)
-            .ok()
-            .and_then(Path::to_str)
-            .filter(|_| {
-                file.is_file()
-                    && file
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmake"))
-            })
-        else {
+        let Ok(resolved) = file.strip_prefix(&p.entry.path) else {
+            return self.report_error(l10n::tr("core.project.invalidToolchainPath"), cx);
+        };
+        // Keep the selected symlink for CMake's relative includes.
+        let selected = path.strip_prefix(&p.entry.path).unwrap_or(resolved);
+        let Some(rel) = selected.to_str().filter(|_| {
+            file.is_file()
+                && file
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("cmake"))
+        }) else {
             return self.report_error(l10n::tr("core.project.invalidToolchainPath"), cx);
         };
         let mut config = p.state.prefs.configuration.clone();

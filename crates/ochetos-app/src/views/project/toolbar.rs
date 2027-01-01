@@ -205,15 +205,17 @@ pub fn render_toolbar(
                                 .item(PopupMenuItem::label(l10n::tr("quickbar.preset.picker")));
                             let owner = ws_preset.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(l10n::tr("quickbar.preset.useToolchain"))
+                                PopupMenuItem::new(l10n::tr("quickbar.preset.chooseToolchainFile"))
                                     .disabled(busy)
-                                    .checked(current_preset.is_none())
                                     .on_click(move |_, _, cx| {
-                                        owner.update(cx, |w, cx| {
-                                            w.update_target_prefs(project_id, cx, |p| {
-                                                p.prefs.configuration.cmake.configure_preset = None;
-                                            });
-                                        });
+                                        Workspace::choose_path(
+                                            &owner,
+                                            false,
+                                            cx,
+                                            move |w, path, cx| {
+                                                w.choose_toolchain(project_id, &path, cx);
+                                            },
+                                        );
                                     }),
                             );
                             for preset in &presets {
@@ -264,25 +266,6 @@ pub fn render_toolbar(
                                         }
                                         build_menu
                                     },
-                                );
-                                let owner = ws_preset.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(l10n::tr(
-                                        "quickbar.preset.toolchainSettings",
-                                    ))
-                                    .disabled(busy)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            Workspace::choose_path(
-                                                &owner,
-                                                false,
-                                                cx,
-                                                move |w, path, cx| {
-                                                    w.choose_toolchain(project_id, path, cx);
-                                                },
-                                            );
-                                        },
-                                    ),
                                 );
                             }
                             menu
