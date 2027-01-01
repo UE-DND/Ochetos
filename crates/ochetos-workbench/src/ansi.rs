@@ -64,12 +64,12 @@ enum ParserState {
     Intermediate,
     Csi(String),
     DiscardCsi,
-    Osc {
+    ControlString {
         escape: bool,
     },
 }
 
-/// Incrementally strips CSI and OSC escape sequences and decodes ANSI SGR colors across streaming reads.
+/// Incrementally strips CSI, OSC, DCS and other control strings and decodes ANSI SGR colors across streaming reads.
 #[derive(Clone, Debug, Default)]
 pub struct AnsiStreamParser {
     state: ParserState,
@@ -115,7 +115,11 @@ impl AnsiStreamParser {
         if input.is_empty() {
             return Vec::new();
         }
-        if self.state == ParserState::Text && !input.contains(['\x1b', '\u{9b}', '\u{9d}']) {
+        if self.state == ParserState::Text
+            && !input.contains([
+                '\x1b', '\u{90}', '\u{98}', '\u{9b}', '\u{9c}', '\u{9d}', '\u{9e}', '\u{9f}',
+            ])
+        {
             return vec![AnsiSegment {
                 text: input.to_string(),
                 style: self.current_style,
@@ -127,33 +131,40 @@ impl AnsiStreamParser {
         for ch in input.chars() {
             let code = ch as u32;
             let state = std::mem::replace(&mut self.state, ParserState::Text);
+            // CAN and SUB abort a pending control sequence, including a split string.
+            if state != ParserState::Text && matches!(ch, '\x18' | '\x1a') {
+                continue;
+            }
             match state {
                 ParserState::Text => match ch {
-                    '\x1b' | '\u{9b}' | '\u{9d}' => {
+                    '\u{9c}' => {}
+                    '\x1b' | '\u{90}' | '\u{98}' | '\u{9b}'..='\u{9f}' => {
                         Self::flush_text(&mut segments, &mut current_text, self.current_style);
                         self.state = match ch {
                             '\u{9b}' => ParserState::Csi(String::new()),
-                            '\u{9d}' => ParserState::Osc { escape: false },
-                            _ => ParserState::Escape,
+                            '\x1b' => ParserState::Escape,
+                            _ => ParserState::ControlString { escape: false },
                         };
                     }
                     _ => current_text.push(ch),
                 },
                 ParserState::Escape if ch == '[' => self.state = ParserState::Csi(String::new()),
-                ParserState::Escape if ch == ']' => self.state = ParserState::Osc { escape: false },
+                ParserState::Escape if matches!(ch, ']' | 'P' | 'X' | '^' | '_') => {
+                    self.state = ParserState::ControlString { escape: false }
+                }
                 ParserState::Escape | ParserState::Intermediate => match code {
                     0x1b => self.state = ParserState::Escape,
                     0x20..=0x2f => self.state = ParserState::Intermediate,
                     0x30..=0x7e => {}
                     _ => current_text.push(ch),
                 },
-                ParserState::Osc { escape } => match ch {
+                ParserState::ControlString { escape } => match ch {
                     '\x07' | '\u{9c}' => {}
                     '\\' if escape => {}
                     // Recover at a line boundary if a device never terminates its OSC.
                     '\r' | '\n' => current_text.push(ch),
                     _ => {
-                        self.state = ParserState::Osc {
+                        self.state = ParserState::ControlString {
                             escape: ch == '\x1b',
                         }
                     }
@@ -207,15 +218,24 @@ impl AnsiStreamParser {
     }
 
     fn apply_sgr(&mut self, raw: &str) {
-        let mut codes = raw.split(';').map(|part| {
-            if part.is_empty() {
-                Some(0)
-            } else {
-                part.parse::<u8>().ok()
-            }
-        });
+        // Colon-separated subparameters are one SGR instruction. Never apply
+        // individual RGB channels as independent intensity or palette changes.
+        let mut codes = raw.split(';');
         while let Some(item) = codes.next() {
-            let Some(code) = item else { continue };
+            if let Some(group) = item.strip_prefix("38:") {
+                self.current_style.foreground = group
+                    .strip_prefix("5:")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .and_then(|index| Self::PALETTE.get(index).copied());
+                continue;
+            }
+            let code = if item.is_empty() {
+                0
+            } else if let Ok(n) = item.parse::<u8>() {
+                n
+            } else {
+                continue;
+            };
             match code {
                 0 => self.current_style = AnsiStyle::PLAIN,
                 1 => self.current_style.bold = true,
@@ -234,14 +254,15 @@ impl AnsiStreamParser {
                 // Consume the entire color group even for unsupported background,
                 // underline and true colors. Components are never independent SGR codes.
                 38 | 48 | 58 => {
-                    let color = match codes.next() {
-                        Some(Some(5)) => {
-                            let Some(Some(index)) = codes.next() else {
+                    let color = match codes.next().and_then(|mode| mode.parse::<u8>().ok()) {
+                        Some(5) => {
+                            let Some(index) = codes.next().and_then(|n| n.parse::<u8>().ok())
+                            else {
                                 continue;
                             };
                             Self::PALETTE.get(usize::from(index)).copied()
                         }
-                        Some(Some(2)) => {
+                        Some(2) => {
                             if codes.nth(2).is_none() {
                                 break;
                             }
@@ -262,6 +283,45 @@ impl AnsiStreamParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_device_strings_and_cancelled_escapes_cannot_inject_diagnostics() {
+        let mut parser = AnsiStreamParser::new();
+        assert_eq!(parser.parse("\x1bPfake.c:1: error: bad\x1b"), []);
+        let parts = parser.parse("\\\u{9f}hidden\u{9c}\x1b[31\x18ok\x1b]discard\x1anext");
+        assert_eq!(
+            parts,
+            [AnsiSegment {
+                text: "oknext".into(),
+                style: AnsiStyle::PLAIN
+            }]
+        );
+        let parts = parser.parse("\x1b[1;38:5:10mgreen\x1b[38:2::1:2:31mnormal");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].style.foreground, Some(AnsiColor::BrightGreen));
+        assert_eq!(
+            parts[1].style,
+            AnsiStyle {
+                bold: true,
+                ..AnsiStyle::PLAIN
+            }
+        );
+    }
+
+    #[test]
+    fn padded_color_modes_consume_their_channels_without_changing_intensity() {
+        let parts = AnsiStreamParser::new().parse("\x1b[38;05;1mred\x1b[48;02;1;2;32m!");
+        assert_eq!(
+            parts,
+            [AnsiSegment {
+                text: "red!".into(),
+                style: AnsiStyle {
+                    foreground: Some(AnsiColor::Red),
+                    ..AnsiStyle::PLAIN
+                },
+            }]
+        );
+    }
 
     #[test]
     fn extended_colors_do_not_turn_components_into_style_changes() {
