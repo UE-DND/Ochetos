@@ -1035,7 +1035,8 @@ pub fn cube(
             logs.stdout(),
             logs.stderr(),
         ),
-    )?;
+    )
+    .map_err(|failure| attach_log_tail(failure, mode, global.quiet, &logs))?;
     let data = passthrough_data(
         None,
         result.status,
@@ -1097,7 +1098,8 @@ pub fn exec(
             logs.stdout(),
             logs.stderr(),
         ),
-    )?;
+    )
+    .map_err(|failure| attach_log_tail(failure, mode, global.quiet, &logs))?;
     let data = passthrough_data(
         Some(program),
         result.status,

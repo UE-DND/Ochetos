@@ -758,6 +758,26 @@ fn invalid_tool_environment_reports_structured_errors_without_leaking_values() {
     assert_eq!(parse_single_json(&result.stdout)["error"]["code"], "io");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn cube_timeout_keeps_the_last_diagnostic_without_escape_sequences() {
+    let root = TempDir::new("timeout-tail");
+    write_mock_cube(
+        root.path(),
+        "#!/bin/sh\nprintf '\\033[31mstage incomplete\\033[0m\\n' >&2\nsleep 10\n",
+    );
+    let result = ochetos_bin()
+        .arg("--toolchain-dir")
+        .arg(root.path())
+        .args(["--timeout", "1", "--json", "cube", "--", "probe"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(124));
+    let json = parse_single_json(&result.stdout);
+    assert_eq!(json["error"]["code"], "timeout");
+    assert_eq!(json["data"]["logTail"], "stage incomplete");
+}
+
 #[test]
 fn invalid_project_options_take_precedence_over_missing_files_and_tools() {
     let root = TempDir::new("invalid-options");
