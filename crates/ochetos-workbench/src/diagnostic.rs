@@ -36,6 +36,13 @@ impl BuildDiagnosticLocation {
     #[must_use]
     pub fn parse_with_message(log_line: &str) -> Option<(Self, &str)> {
         let line = log_line.trim();
+        // MSBuild prefixes parallel project output with a numeric node id.
+        let line = match line.split_once('>') {
+            Some((node, rest)) if !node.is_empty() && node.bytes().all(|b| b.is_ascii_digit()) => {
+                rest.trim_start()
+            }
+            _ => line,
+        };
         if let Some(loc) = Self::parse_cmake(line) {
             return Some((loc, line));
         }
@@ -44,6 +51,23 @@ impl BuildDiagnosticLocation {
             .or_else(|| line.strip_prefix("from "))
         {
             return Self::extract_path_line_column(rest, false).map(|(loc, _)| (loc, line));
+        }
+        if let Some(quoted) = line.strip_prefix('"')
+            && let Some((path, suffix)) = quoted.split_once("\", line ")
+            && let Some((row, message)) = suffix.split_once(':')
+            && Self::is_plausible_path(path)
+            && Self::is_diagnostic_tail(&suffix[row.len()..])
+        {
+            // Arm Compiler reports a quoted path and a line without a column.
+            let line = row.parse::<usize>().ok().filter(|&n| n > 0)?;
+            return Some((
+                Self {
+                    path: path.to_owned(),
+                    line,
+                    column: None,
+                },
+                message.trim_start(),
+            ));
         }
         let source = Self::strip_linker_prefix(line);
         Self::extract_path_line_column(source, true).or_else(|| Self::parse_msvc(source))
@@ -76,18 +100,33 @@ impl BuildDiagnosticLocation {
     fn strip_linker_prefix(mut line: &str) -> &str {
         // Remove only recognized tool and object labels. Drive colons and spaces
         // in the actual source path must survive on both platforms.
-        while let Some((prefix, rest)) = line.split_once(": ") {
+        loop {
+            let start = if Self::has_windows_drive_prefix(line) {
+                2
+            } else {
+                0
+            };
+            let Some(offset) = line[start..].find(':') else {
+                break;
+            };
+            let (prefix, rest) = line.split_at(start + offset);
+            let rest = &rest[1..];
             let name = prefix.rsplit(['/', '\\']).next().unwrap_or(prefix);
             let tool = name.trim_suffix(".exe");
             if !matches!(tool, "ld" | "ld.bfd" | "ld.lld")
                 && !tool.ends_with("-ld")
                 && !tool.ends_with("-ld.bfd")
+                && !tool.ends_with("-ld.lld")
                 && !Path::new(name.trim_suffix(')'))
                     .extension()
                     .is_some_and(|ext| {
                         ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj")
                     })
             {
+                break;
+            }
+            // A bare object may itself be the diagnostic location.
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 break;
             }
             line = rest.trim_start();
@@ -109,12 +148,19 @@ impl BuildDiagnosticLocation {
             ),
             None => (coords, None),
         };
-        let line = line.parse::<usize>().ok()?;
+        let line = line.trim().parse::<usize>().ok()?;
         let message = tail.trim_start();
-        let category = message.split_once(':')?.0.to_ascii_lowercase();
-        let category = category.trim_prefix("fatal ");
-        let severity = category.split_ascii_whitespace().next()?;
-        if line == 0 || !matches!(severity, "warning" | "error" | "note") {
+        let category = message.split_once(':')?.0;
+        let mut words = category.split_ascii_whitespace();
+        let mut severity = words.next()?;
+        if severity.eq_ignore_ascii_case("fatal") {
+            severity = words.next()?;
+        }
+        if line == 0
+            || !["warning", "error", "note"]
+                .iter()
+                .any(|s| severity.eq_ignore_ascii_case(s))
+        {
             return None;
         }
         Some((
@@ -164,15 +210,8 @@ impl BuildDiagnosticLocation {
             let colon = search_start + rel_colon;
             let after_colon = colon + 1;
             let line_digits_end = Self::digits_end(substring, after_colon);
-            if line_digits_end > after_colon
-                && let Ok(line) = substring[after_colon..line_digits_end].parse::<usize>()
-                && line > 0
-            {
+            if line_digits_end > after_colon {
                 let raw_path = substring[..colon].trim();
-                if !Self::is_plausible_path(raw_path) {
-                    search_start = after_colon;
-                    continue;
-                }
 
                 let mut column = None;
                 let mut tail_start = line_digits_end;
@@ -198,7 +237,12 @@ impl BuildDiagnosticLocation {
                 } else {
                     tail.is_empty() || tail.starts_with(':') || tail.starts_with(',')
                 };
-                if valid_tail {
+                if valid_tail && Self::is_plausible_path(raw_path) {
+                    // A bad row must not turn the column into a row and become part of the path.
+                    let line = substring[after_colon..line_digits_end]
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n > 0)?;
                     return Some((
                         Self {
                             path: raw_path.to_string(),
@@ -235,10 +279,12 @@ impl BuildDiagnosticLocation {
             let lower = after_colon.to_ascii_lowercase();
             return Self::LINKER_MARKERS.iter().any(|m| lower.contains(m));
         }
-        let message = after_colon.trim().to_ascii_lowercase();
-        Self::DIAGNOSTIC_PREFIXES
-            .iter()
-            .any(|p| message.starts_with(p))
+        let message = after_colon.trim_start();
+        Self::DIAGNOSTIC_PREFIXES.iter().any(|p| {
+            message
+                .get(..p.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        })
     }
 
     const fn has_windows_drive_prefix(path: &str) -> bool {
@@ -250,7 +296,11 @@ impl BuildDiagnosticLocation {
     }
 
     fn is_plausible_path(path: &str) -> bool {
-        if path.is_empty() || path.contains("://") || path.starts_with('[') {
+        if path.is_empty()
+            || path.contains("://")
+            || path.starts_with('[')
+            || path.contains(['\0', '\n', '\r'])
+        {
             return false;
         }
         let Some(last) = path.rsplit(['/', '\\']).next() else {
@@ -391,6 +441,48 @@ mod tests {
             "main.c(0): error C1: bad",
             "main.c(3): task: building",
             "main.c(1,b): error: bad",
+        ] {
+            assert_eq!(BuildDiagnosticLocation::parse(invalid), None);
+        }
+    }
+
+    #[test]
+    fn numbers_inside_directory_names_do_not_hide_the_source_location() {
+        for path in [
+            "src/board:0/main.c",
+            "src/board:18446744073709551616/main.c",
+        ] {
+            let loc = BuildDiagnosticLocation::parse(&format!("{path}:12: error: x")).unwrap();
+            assert_eq!((loc.path.as_str(), loc.line, loc.column), (path, 12, None));
+        }
+    }
+
+    #[test]
+    fn compiler_and_linker_wrappers_keep_the_real_source_path_and_message() {
+        for (line, message) in [
+            (
+                r"12> C:\Build\main.c( 42, 0 ): warning C4005: redefined",
+                "warning C4005: redefined",
+            ),
+            (
+                r"arm-none-eabi-ld: lib.a(board.o):C:\Build\main.c:42: undefined reference to x",
+                "undefined reference to x",
+            ),
+            (
+                r#""C:\Build\main.c", line 42: Error: #20: undefined"#,
+                "Error: #20: undefined",
+            ),
+        ] {
+            let (loc, msg) = BuildDiagnosticLocation::parse_with_message(line).unwrap();
+            assert_eq!(
+                (loc.path.as_str(), loc.line, loc.column, msg),
+                (r"C:\Build\main.c", 42, None, message)
+            );
+        }
+        for invalid in [
+            "src.c:0:5: error: bad",
+            "src.c:18446744073709551616:5: warning: bad",
+            "a.c\0:3: error: bad",
         ] {
             assert_eq!(BuildDiagnosticLocation::parse(invalid), None);
         }
